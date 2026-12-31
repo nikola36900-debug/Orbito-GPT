@@ -8,7 +8,8 @@ import { HistoryDrawer } from "@/components/HistoryDrawer";
 import { MessageContent } from "@/components/MessageContent";
 import { OrbitoLogo } from "@/components/OrbitoLogo";
 import { ThinkingOrb } from "@/components/ThinkingOrb";
-import { VoiceRecorderBar } from "@/components/VoiceRecorderPill";
+import { VoiceRecorderBar, type SttEngine } from "@/components/VoiceRecorderPill";
+import { transcribeFileWithTinyAsr } from "@/lib/tinyasrEngine";
 import {
   HISTORY_STORAGE_KEY,
   THEME_STORAGE_KEY,
@@ -231,6 +232,7 @@ export default function Home() {
   const [mode, setMode] = useState<string>("normal");
   const [theme, setTheme] = useState<ThemeAccent>("amber");
   const [voiceLang, setVoiceLang] = useState<string>("auto");
+  const [sttEngine, setSttEngine] = useState<SttEngine>("tinyasr");
   const [voiceState, setVoiceState] = useState<VoiceState>("idle");
   const [liveVoiceOpen, setLiveVoiceOpen] = useState(false);
   const [speakingId, setSpeakingId] = useState<string | null>(null);
@@ -459,6 +461,19 @@ export default function Home() {
     async (file: File) => {
       setVoiceState("uploading");
       try {
+        if (sttEngine === "tinyasr") {
+          showToast("ok", "Transcribing locally with TinyASR…");
+          const text = await transcribeFileWithTinyAsr(file, voiceLang, (label) => {
+            showToast("ok", label);
+          });
+          if (!text) {
+            showToast("error", "No clear speech detected in audio file.");
+          } else {
+            handleTranscribedText(text);
+          }
+          return;
+        }
+
         const form = new FormData();
         form.append("audio", file);
         if (voiceLang !== "auto") form.append("language", voiceLang);
@@ -471,12 +486,12 @@ export default function Home() {
           handleTranscribedText(data.text);
         }
       } catch {
-        showToast("error", "Network error while transcribing audio file.");
+        showToast("error", "Could not transcribe audio file.");
       } finally {
         setVoiceState("idle");
       }
     },
-    [handleTranscribedText, showToast, voiceLang]
+    [handleTranscribedText, showToast, sttEngine, voiceLang]
   );
 
   const processPdfFile = useCallback(
@@ -1578,6 +1593,7 @@ export default function Home() {
           >
             {voiceState === "recording" || voiceState === "transcribing" ? (
               <VoiceRecorderBar
+                engine={sttEngine}
                 language={voiceLang}
                 onTranscribed={handleTranscribedText}
                 onError={handleVoiceError}
@@ -1681,10 +1697,32 @@ export default function Home() {
             )}
           </form>
 
-          {/* Compact footer with language & creator credit */}
+          {/* Compact footer with STT engine toggle, language & creator credit */}
           <div className="mt-2.5 flex flex-wrap items-center justify-center gap-2 text-[11.5px] font-medium tracking-wide text-zinc-500">
-            <span>Whisper STT · Qwen Vision · PDF &amp; File Q&amp;A</span>
+            <span>
+              {sttEngine === "tinyasr" ? "TinyASR On-Device" : "Whisper Cloud"} · Qwen Vision · PDF &amp; File Q&amp;A
+            </span>
             <span className="text-white/20">·</span>
+            <div
+              className="inline-flex items-center gap-1 rounded-full border border-white/10 bg-white/[0.03] p-0.5"
+              role="group"
+              aria-label="Speech to text engine"
+            >
+              {(["tinyasr", "whisper"] as const).map((eng) => (
+                <button
+                  key={eng}
+                  type="button"
+                  onClick={() => setSttEngine(eng)}
+                  className={`rounded-full px-2 py-0.5 text-[10.5px] font-semibold transition ${
+                    sttEngine === eng
+                      ? "bg-white/16 text-white"
+                      : "text-zinc-400 hover:text-zinc-200"
+                  }`}
+                >
+                  {eng === "tinyasr" ? "TinyASR" : "Whisper"}
+                </button>
+              ))}
+            </div>
             <div
               className="inline-flex items-center gap-1 rounded-full border border-white/10 bg-white/[0.03] p-0.5"
               role="group"

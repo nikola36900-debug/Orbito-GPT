@@ -1,8 +1,19 @@
 "use client";
 
 import React, { useCallback, useEffect, useRef, useState } from "react";
+import {
+  TinyAsrTranscript,
+  ensureTinyAsrReady,
+  openTinyAsrMic,
+  pushTinyAsrAudio,
+  startTinyAsrSession,
+  stopTinyAsrSession,
+} from "@/lib/tinyasrEngine";
+
+export type SttEngine = "tinyasr" | "whisper";
 
 type VoiceRecorderBarProps = {
+  engine: SttEngine;
   onTranscribed: (text: string) => void;
   onError: (msg: string) => void;
   onStateChange: (state: "idle" | "recording" | "transcribing") => void;
@@ -40,10 +51,12 @@ function formatTimer(seconds: number): string {
 }
 
 /**
- * Live audio-reactive waveform recorder powered by MediaRecorder + Web Audio
- * AnalyserNode, uploading straight to Groq Whisper (/api/transcribe).
+ * Dual-engine voice recorder pill:
+ * - `tinyasr`: 100% on-device WebAssembly streaming ASR (live words as you speak!)
+ * - `whisper`: Groq cloud Whisper v3 Turbo fallback
  */
 export function VoiceRecorderBar({
+  engine,
   onTranscribed,
   onError,
   onStateChange,
@@ -53,16 +66,28 @@ export function VoiceRecorderBar({
   const [levels, setLevels] = useState<number[]>(() =>
     Array.from({ length: BAR_COUNT }, () => 0.14)
   );
-  const [status, setStatus] = useState<"recording" | "transcribing">("recording");
+  const [status, setStatus] = useState<
+    "downloading" | "recording" | "transcribing"
+  >(engine === "tinyasr" ? "downloading" : "recording");
+  const [dlLabel, setDlLabel] = useState("Loading TinyASR…");
+  const [dlPct, setDlPct] = useState(0);
+  const [liveText, setLiveText] = useState("");
 
-  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
-  const streamRef = useRef<MediaStream | null>(null);
-  const chunksRef = useRef<Blob[]>([]);
+  // Shared refs
   const cancelledRef = useRef(false);
+  const timerRef = useRef<number | null>(null);
+  const streamRef = useRef<MediaStream | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const rafRef = useRef<number | null>(null);
-  const timerRef = useRef<number | null>(null);
+
+  // Whisper refs
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const chunksRef = useRef<Blob[]>([]);
   const mimeRef = useRef<string>("audio/webm");
+
+  // TinyASR refs
+  const transcriptRef = useRef<TinyAsrTranscript>(new TinyAsrTranscript());
+  const tinyActiveRef = useRef(false);
 
   const cleanupMedia = useCallback(() => {
     if (rafRef.current !== null) {
@@ -83,29 +108,25 @@ export function VoiceRecorderBar({
     }
   }, []);
 
-  const transcribeBlob = useCallback(
+  const transcribeWhisperBlob = useCallback(
     async (blob: Blob) => {
       setStatus("transcribing");
       onStateChange("transcribing");
-
       try {
         const ext = extFromMime(blob.type || mimeRef.current);
         const file = new File([blob], `voice-${Date.now()}.${ext}`, {
           type: blob.type || mimeRef.current || "audio/webm",
         });
-
         const form = new FormData();
         form.append("audio", file);
         if (language && language !== "auto") {
           form.append("language", language);
         }
-
         const res = await fetch("/api/transcribe", {
           method: "POST",
           body: form,
         });
         const data = await res.json().catch(() => null);
-
         if (!res.ok || !data?.text) {
           onError(data?.error || "Could not transcribe voice recording.");
         } else {
@@ -120,11 +141,93 @@ export function VoiceRecorderBar({
     [language, onError, onStateChange, onTranscribed]
   );
 
+  // TinyASR live on-device streaming lifecycle
   useEffect(() => {
+    if (engine !== "tinyasr") return;
+    let active = true;
+    cancelledRef.current = false;
+    tinyActiveRef.current = false;
+    transcriptRef.current.reset();
+    setLiveText("");
+
+    async function bootTinyAsr() {
+      try {
+        setStatus("downloading");
+        const pack = await ensureTinyAsrReady(language, (label, pct) => {
+          if (!active) return;
+          setDlLabel(label);
+          setDlPct(pct);
+        });
+        if (!active || cancelledRef.current) return;
+
+        await startTinyAsrSession(pack, (events) => {
+          if (!active) return;
+          transcriptRef.current.apply(events);
+          setLiveText(transcriptRef.current.text());
+        });
+
+        const { stream, ctx } = await openTinyAsrMic(
+          (pcm) => {
+            if (!active || cancelledRef.current) return;
+            pushTinyAsrAudio(pcm);
+          },
+          (lv) => {
+            if (!active) return;
+            setLevels((prev) => [...prev.slice(1), lv]);
+          }
+        );
+
+        if (!active || cancelledRef.current) {
+          stream.getTracks().forEach((t) => t.stop());
+          void ctx.close().catch(() => {});
+          await stopTinyAsrSession();
+          return;
+        }
+
+        streamRef.current = stream;
+        audioCtxRef.current = ctx;
+        tinyActiveRef.current = true;
+        setStatus("recording");
+        onStateChange("recording");
+
+        const startedAt = Date.now();
+        timerRef.current = window.setInterval(() => {
+          setElapsed(Math.floor((Date.now() - startedAt) / 1000));
+        }, 250);
+      } catch (err) {
+        cleanupMedia();
+        const name = (err as Error)?.name;
+        if (name === "NotAllowedError" || name === "PermissionDeniedError") {
+          onError("Microphone permission denied. Allow mic access and try again.");
+        } else {
+          onError(
+            `TinyASR error: ${(err as Error)?.message || "Could not start on-device ASR."} Try switching to Whisper.`
+          );
+        }
+        onStateChange("idle");
+      }
+    }
+
+    void bootTinyAsr();
+
+    return () => {
+      active = false;
+      cancelledRef.current = true;
+      cleanupMedia();
+      if (tinyActiveRef.current) {
+        tinyActiveRef.current = false;
+        void stopTinyAsrSession();
+      }
+    };
+  }, [cleanupMedia, engine, language, onError, onStateChange]);
+
+  // Groq Whisper cloud recording lifecycle
+  useEffect(() => {
+    if (engine !== "whisper") return;
     let active = true;
     cancelledRef.current = false;
 
-    async function startRecording() {
+    async function startWhisper() {
       if (
         typeof navigator === "undefined" ||
         !navigator.mediaDevices?.getUserMedia
@@ -148,7 +251,6 @@ export function VoiceRecorderBar({
         }
         streamRef.current = stream;
 
-        // Live waveform visualizer using Web Audio AnalyserNode
         try {
           const AudioCtx =
             window.AudioContext ||
@@ -172,16 +274,14 @@ export function VoiceRecorderBar({
                 dataArray.length - 1,
                 Math.floor((i / BAR_COUNT) * (dataArray.length * 0.75))
               );
-              const val = dataArray[binIdx] / 255;
-              // Add subtle gentle floor so idle mic feels alive
-              next.push(Math.max(0.14, Math.min(1, val * 1.15)));
+              next.push(Math.max(0.14, Math.min(1, (dataArray[binIdx] / 255) * 1.15)));
             }
             setLevels(next);
             rafRef.current = requestAnimationFrame(tick);
           };
           rafRef.current = requestAnimationFrame(tick);
         } catch {
-          // Visualizer optional if AudioContext blocked
+          // optional visualizer
         }
 
         const chosenMime = pickMimeType();
@@ -192,11 +292,8 @@ export function VoiceRecorderBar({
 
         chunksRef.current = [];
         recorder.ondataavailable = (ev) => {
-          if (ev.data && ev.data.size > 0) {
-            chunksRef.current.push(ev.data);
-          }
+          if (ev.data && ev.data.size > 0) chunksRef.current.push(ev.data);
         };
-
         recorder.onstop = () => {
           cleanupMedia();
           if (cancelledRef.current) {
@@ -207,15 +304,16 @@ export function VoiceRecorderBar({
             type: recorder.mimeType || mimeRef.current,
           });
           if (blob.size < 400) {
-            onError("Recording was too short. Please hold/speak a moment longer.");
+            onError("Recording was too short. Please speak a moment longer.");
             onStateChange("idle");
             return;
           }
-          void transcribeBlob(blob);
+          void transcribeWhisperBlob(blob);
         };
 
         recorder.start(200);
         mediaRecorderRef.current = recorder;
+        setStatus("recording");
         onStateChange("recording");
 
         const startedAt = Date.now();
@@ -226,19 +324,15 @@ export function VoiceRecorderBar({
         cleanupMedia();
         const name = (err as Error)?.name;
         if (name === "NotAllowedError" || name === "PermissionDeniedError") {
-          onError(
-            "Microphone permission denied. Allow mic access in your browser address bar and try again."
-          );
-        } else if (name === "NotFoundError") {
-          onError("No microphone found. Connect a mic or upload an audio file.");
+          onError("Microphone permission denied. Allow mic access and try again.");
         } else {
-          onError("Could not access microphone. Try uploading an audio file instead.");
+          onError("Could not access microphone. Try uploading an audio file.");
         }
         onStateChange("idle");
       }
     }
 
-    void startRecording();
+    void startWhisper();
 
     return () => {
       active = false;
@@ -255,10 +349,19 @@ export function VoiceRecorderBar({
       }
       cleanupMedia();
     };
-  }, [cleanupMedia, onError, onStateChange, transcribeBlob]);
+  }, [cleanupMedia, engine, onError, onStateChange, transcribeWhisperBlob]);
 
-  function handleCancel() {
+  async function handleCancel() {
     cancelledRef.current = true;
+    if (engine === "tinyasr") {
+      cleanupMedia();
+      if (tinyActiveRef.current) {
+        tinyActiveRef.current = false;
+        await stopTinyAsrSession();
+      }
+      onStateChange("idle");
+      return;
+    }
     const rec = mediaRecorderRef.current;
     if (rec && rec.state !== "inactive") {
       rec.stop();
@@ -268,11 +371,58 @@ export function VoiceRecorderBar({
     }
   }
 
-  function handleFinish() {
+  async function handleFinish() {
+    if (engine === "tinyasr") {
+      if (!tinyActiveRef.current) return;
+      tinyActiveRef.current = false;
+      cleanupMedia();
+      setStatus("transcribing");
+      onStateChange("transcribing");
+      await stopTinyAsrSession();
+      const finalText = transcriptRef.current.text();
+      if (!finalText) {
+        onError("No clear speech detected. Speak closer and try again.");
+      } else {
+        onTranscribed(finalText);
+      }
+      onStateChange("idle");
+      return;
+    }
     const rec = mediaRecorderRef.current;
     if (rec && rec.state === "recording") {
       rec.stop();
     }
+  }
+
+  if (status === "downloading") {
+    return (
+      <div className="flex w-full items-center gap-2.5">
+        <button
+          type="button"
+          onClick={() => void handleCancel()}
+          aria-label="Cancel download"
+          className="inline-flex h-[44px] w-[44px] shrink-0 items-center justify-center rounded-full border border-white/14 bg-white/[0.06] text-zinc-300 transition hover:bg-white/[0.12] hover:text-white"
+        >
+          ×
+        </button>
+        <div className="glass-input-well flex flex-1 flex-col justify-center gap-1.5 rounded-full px-4 py-2">
+          <div className="flex items-center justify-between gap-2 text-[12px]">
+            <span className="thinking-shimmer-text truncate font-semibold">
+              {dlLabel}
+            </span>
+            <span className="shrink-0 tabular-nums text-zinc-400">
+              {Math.round(dlPct * 100)}%
+            </span>
+          </div>
+          <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/10">
+            <div
+              className="h-full rounded-full bg-gradient-to-r from-sky-300 via-white to-emerald-300 transition-[width] duration-150"
+              style={{ width: `${Math.max(4, Math.round(dlPct * 100))}%` }}
+            />
+          </div>
+        </div>
+      </div>
+    );
   }
 
   if (status === "transcribing") {
@@ -291,19 +441,15 @@ export function VoiceRecorderBar({
                 mask: "radial-gradient(farthest-side, transparent calc(100% - 2.5px), #000 calc(100% - 2px))",
               }}
             />
-            <svg
-              className="h-3.5 w-3.5 text-sky-200"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="2"
-            >
+            <svg className="h-3.5 w-3.5 text-sky-200" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
               <rect x="9" y="3" width="6" height="11" rx="3" />
               <path d="M5 11a7 7 0 0014 0M12 18v3" strokeLinecap="round" />
             </svg>
           </span>
           <span className="thinking-shimmer-text text-[14px] font-semibold">
-            Transcribing with Whisper…
+            {engine === "tinyasr"
+              ? "Refining with TinyASR…"
+              : "Transcribing with Whisper…"}
           </span>
         </div>
         <span className="rounded-full border border-white/10 bg-white/[0.04] px-3 py-1 text-[11.5px] font-medium text-zinc-400">
@@ -315,52 +461,55 @@ export function VoiceRecorderBar({
 
   return (
     <div className="flex w-full items-center gap-2.5">
-      {/* Cancel pill */}
       <button
         type="button"
-        onClick={handleCancel}
+        onClick={() => void handleCancel()}
         aria-label="Cancel voice recording"
-        className="inline-flex h-[46px] w-[46px] shrink-0 items-center justify-center rounded-full border border-white/14 bg-white/[0.06] text-zinc-300 transition hover:border-white/28 hover:bg-white/[0.12] hover:text-white active:scale-95"
+        className="inline-flex h-[44px] w-[44px] shrink-0 items-center justify-center rounded-full border border-white/14 bg-white/[0.06] text-zinc-300 transition hover:border-white/28 hover:bg-white/[0.12] hover:text-white active:scale-95"
       >
         <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2">
           <path d="M6 6l12 12M18 6L6 18" strokeLinecap="round" />
         </svg>
       </button>
 
-      {/* Live audio-reactive waveform well */}
       <div className="glass-input-well flex flex-1 items-center gap-3 overflow-hidden rounded-full px-4 py-2.5">
         <span className="relative flex h-2.5 w-2.5 shrink-0 items-center justify-center">
           <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-rose-400 opacity-75" />
           <span className="relative inline-flex h-2 w-2 rounded-full bg-rose-400 shadow-[0_0_10px_rgba(251,113,133,0.9)]" />
         </span>
 
-        <div
-          className="flex h-6 flex-1 items-center justify-center gap-[3px]"
-          aria-label="Live microphone waveform"
-        >
-          {levels.map((lv, idx) => (
-            <span
-              key={idx}
-              className="w-[3px] rounded-full bg-gradient-to-t from-sky-300/75 via-white to-rose-200 transition-[height] duration-75"
-              style={{
-                height: `${Math.max(4, Math.round(lv * 24))}px`,
-                opacity: 0.45 + lv * 0.55,
-              }}
-            />
-          ))}
-        </div>
+        {engine === "tinyasr" && liveText ? (
+          <span className="flex-1 truncate text-[14px] font-medium text-white">
+            {liveText}
+          </span>
+        ) : (
+          <div
+            className="flex h-6 flex-1 items-center justify-center gap-[3px]"
+            aria-label="Live microphone waveform"
+          >
+            {levels.map((lv, idx) => (
+              <span
+                key={idx}
+                className="w-[3px] rounded-full bg-gradient-to-t from-sky-300/75 via-white to-rose-200 transition-[height] duration-75"
+                style={{
+                  height: `${Math.max(4, Math.round(lv * 24))}px`,
+                  opacity: 0.45 + lv * 0.55,
+                }}
+              />
+            ))}
+          </div>
+        )}
 
-        <span className="shrink-0 text-[12.5px] font-semibold tabular-nums text-zinc-200">
+        <span className="shrink-0 text-[12px] font-semibold tabular-nums text-zinc-200">
           {formatTimer(elapsed)}
         </span>
       </div>
 
-      {/* Done / Transcribe pill */}
       <button
         type="button"
-        onClick={handleFinish}
-        aria-label="Finish recording and transcribe"
-        className="white-glow-pill inline-flex h-[46px] shrink-0 items-center justify-center gap-1.5 rounded-full px-5 text-[14px] font-semibold"
+        onClick={() => void handleFinish()}
+        aria-label="Finish recording and insert text"
+        className="white-glow-pill inline-flex h-[44px] shrink-0 items-center justify-center gap-1.5 rounded-full px-4 text-[14px] font-semibold sm:px-5"
       >
         <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4">
           <path d="M5 13l4 4L19 7" strokeLinecap="round" strokeLinejoin="round" />

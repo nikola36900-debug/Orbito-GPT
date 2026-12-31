@@ -10,17 +10,37 @@ import {
   stopTinyAsrSession,
 } from "@/lib/tinyasrEngine";
 
-export type SttEngine = "tinyasr" | "whisper";
+export type SttEngine = "live" | "tinyasr" | "whisper";
 
 type VoiceRecorderBarProps = {
   engine: SttEngine;
+  onLiveText?: (text: string) => void;
   onTranscribed: (text: string) => void;
   onError: (msg: string) => void;
   onStateChange: (state: "idle" | "recording" | "transcribing") => void;
   language: string;
 };
 
-const BAR_COUNT = 22;
+type SpeechRecEvent = {
+  resultIndex: number;
+  results: ArrayLike<{
+    isFinal: boolean;
+    0: { transcript: string };
+  }>;
+};
+
+type SpeechRecInstance = {
+  continuous: boolean;
+  interimResults: boolean;
+  lang: string;
+  onresult: ((ev: SpeechRecEvent) => void) | null;
+  onerror: ((ev: { error?: string }) => void) | null;
+  onend: (() => void) | null;
+  start: () => void;
+  stop: () => void;
+};
+
+const BAR_COUNT = 20;
 
 function pickMimeType(): string {
   if (typeof MediaRecorder === "undefined") return "";
@@ -51,12 +71,14 @@ function formatTimer(seconds: number): string {
 }
 
 /**
- * Dual-engine voice recorder pill:
- * - `tinyasr`: 100% on-device WebAssembly streaming ASR (live words as you speak!)
- * - `whisper`: Groq cloud Whisper v3 Turbo fallback
+ * Triple-engine voice recorder pill:
+ * - `live`: Instant zero-download browser SpeechRecognition (`interimResults: true`) — words appear live AS you speak!
+ * - `tinyasr`: On-device WebAssembly streaming ASR (live words + high-accuracy second-pass!)
+ * - `whisper`: Groq cloud Whisper v3 Turbo (batch upload after Done)
  */
 export function VoiceRecorderBar({
   engine,
+  onLiveText,
   onTranscribed,
   onError,
   onStateChange,
@@ -73,12 +95,17 @@ export function VoiceRecorderBar({
   const [dlPct, setDlPct] = useState(0);
   const [liveText, setLiveText] = useState("");
 
-  // Shared refs
   const cancelledRef = useRef(false);
   const timerRef = useRef<number | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const rafRef = useRef<number | null>(null);
+
+  // Live Web Speech API refs
+  const speechRecRef = useRef<SpeechRecInstance | null>(null);
+  const liveFinalRef = useRef("");
+  const liveInterimRef = useRef("");
+  const finishingRef = useRef(false);
 
   // Whisper refs
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
@@ -108,40 +135,128 @@ export function VoiceRecorderBar({
     }
   }, []);
 
-  const transcribeWhisperBlob = useCallback(
-    async (blob: Blob) => {
-      setStatus("transcribing");
-      onStateChange("transcribing");
-      try {
-        const ext = extFromMime(blob.type || mimeRef.current);
-        const file = new File([blob], `voice-${Date.now()}.${ext}`, {
-          type: blob.type || mimeRef.current || "audio/webm",
-        });
-        const form = new FormData();
-        form.append("audio", file);
-        if (language && language !== "auto") {
-          form.append("language", language);
-        }
-        const res = await fetch("/api/transcribe", {
-          method: "POST",
-          body: form,
-        });
-        const data = await res.json().catch(() => null);
-        if (!res.ok || !data?.text) {
-          onError(data?.error || "Could not transcribe voice recording.");
-        } else {
-          onTranscribed(data.text);
-        }
-      } catch {
-        onError("Network error while transcribing audio.");
-      } finally {
-        onStateChange("idle");
-      }
-    },
-    [language, onError, onStateChange, onTranscribed]
-  );
+  // 1. Instant Browser Live Speech Recognition (`interimResults: true`)
+  useEffect(() => {
+    if (engine !== "live") return;
+    let active = true;
+    cancelledRef.current = false;
+    finishingRef.current = false;
+    liveFinalRef.current = "";
+    liveInterimRef.current = "";
+    setLiveText("");
 
-  // TinyASR live on-device streaming lifecycle
+    const win = window as unknown as {
+      SpeechRecognition?: new () => SpeechRecInstance;
+      webkitSpeechRecognition?: new () => SpeechRecInstance;
+    };
+    const SR = win.SpeechRecognition || win.webkitSpeechRecognition;
+    if (!SR) {
+      onError(
+        "Live browser dictation isn't supported in this browser. Switch to TinyASR or Whisper below!"
+      );
+      onStateChange("idle");
+      return;
+    }
+
+    try {
+      const rec = new SR();
+      rec.continuous = true;
+      rec.interimResults = true;
+      rec.lang =
+        language === "hi"
+          ? "hi-IN"
+          : language === "en"
+            ? "en-US"
+            : navigator.language || "en-US";
+
+      rec.onresult = (ev) => {
+        if (!active || cancelledRef.current) return;
+        let finalSeg = "";
+        let interimSeg = "";
+        for (let i = 0; i < ev.results.length; i++) {
+          const piece = ev.results[i][0]?.transcript || "";
+          if (ev.results[i].isFinal) {
+            finalSeg += piece;
+          } else {
+            interimSeg += piece;
+          }
+        }
+        liveFinalRef.current = finalSeg.trim();
+        liveInterimRef.current = interimSeg.trim();
+        const combined = `${liveFinalRef.current} ${liveInterimRef.current}`.trim();
+        setLiveText(combined);
+        onLiveText?.(combined);
+      };
+
+      rec.onerror = (ev) => {
+        if (!active || cancelledRef.current) return;
+        if (ev.error === "not-allowed" || ev.error === "service-not-allowed") {
+          onError("Microphone permission denied. Allow mic access and try again.");
+          onStateChange("idle");
+        } else if (ev.error === "no-speech") {
+          // Wait quietly while user breathes
+        } else if (ev.error === "network") {
+          onError("Browser live speech lost network. Switch to TinyASR (offline)!");
+          onStateChange("idle");
+        }
+      };
+
+      rec.onend = () => {
+        if (!active) return;
+        if (cancelledRef.current) {
+          onStateChange("idle");
+          return;
+        }
+        if (finishingRef.current) {
+          const finalText = `${liveFinalRef.current} ${liveInterimRef.current}`.trim();
+          onLiveText?.("");
+          if (!finalText) {
+            onError("No speech detected. Speak closer and try again.");
+          } else {
+            onTranscribed(finalText);
+          }
+          onStateChange("idle");
+          return;
+        }
+        // Keep listening continuously on Chrome/Android if stopped automatically after pause
+        try {
+          rec.start();
+        } catch {
+          // ignore if already started
+        }
+      };
+
+      rec.start();
+      speechRecRef.current = rec;
+      setStatus("recording");
+      onStateChange("recording");
+
+      const startedAt = Date.now();
+      timerRef.current = window.setInterval(() => {
+        setElapsed(Math.floor((Date.now() - startedAt) / 1000));
+      }, 250);
+    } catch {
+      onError("Could not start live speech recognition. Try TinyASR or Whisper.");
+      onStateChange("idle");
+    }
+
+    return () => {
+      active = false;
+      cancelledRef.current = true;
+      onLiveText?.("");
+      if (speechRecRef.current) {
+        try {
+          speechRecRef.current.stop();
+        } catch {
+          // ignore
+        }
+        speechRecRef.current = null;
+      }
+      cleanupMedia();
+    };
+  }, [cleanupMedia, engine, language, onError, onLiveText, onStateChange, onTranscribed]);
+
+  // 2. TinyASR On-Device WebAssembly streaming lifecycle
   useEffect(() => {
     if (engine !== "tinyasr") return;
     let active = true;
@@ -163,7 +278,9 @@ export function VoiceRecorderBar({
         await startTinyAsrSession(pack, (events) => {
           if (!active) return;
           transcriptRef.current.apply(events);
-          setLiveText(transcriptRef.current.text());
+          const t = transcriptRef.current.text();
+          setLiveText(t);
+          onLiveText?.(t);
         });
 
         const { stream, ctx } = await openTinyAsrMic(
@@ -201,7 +318,7 @@ export function VoiceRecorderBar({
           onError("Microphone permission denied. Allow mic access and try again.");
         } else {
           onError(
-            `TinyASR error: ${(err as Error)?.message || "Could not start on-device ASR."} Try switching to Whisper.`
+            `TinyASR error: ${(err as Error)?.message || "Could not start."} Try Live or Whisper.`
           );
         }
         onStateChange("idle");
@@ -213,15 +330,48 @@ export function VoiceRecorderBar({
     return () => {
       active = false;
       cancelledRef.current = true;
+      onLiveText?.("");
       cleanupMedia();
       if (tinyActiveRef.current) {
         tinyActiveRef.current = false;
         void stopTinyAsrSession();
       }
     };
-  }, [cleanupMedia, engine, language, onError, onStateChange]);
+  }, [cleanupMedia, engine, language, onError, onLiveText, onStateChange]);
 
-  // Groq Whisper cloud recording lifecycle
+  // 3. Groq Whisper cloud recording lifecycle
+  const transcribeWhisperBlob = useCallback(
+    async (blob: Blob) => {
+      setStatus("transcribing");
+      onStateChange("transcribing");
+      try {
+        const ext = extFromMime(blob.type || mimeRef.current);
+        const file = new File([blob], `voice-${Date.now()}.${ext}`, {
+          type: blob.type || mimeRef.current || "audio/webm",
+        });
+        const form = new FormData();
+        form.append("audio", file);
+        if (language && language !== "auto") form.append("language", language);
+
+        const res = await fetch("/api/transcribe", {
+          method: "POST",
+          body: form,
+        });
+        const data = await res.json().catch(() => null);
+        if (!res.ok || !data?.text) {
+          onError(data?.error || "Could not transcribe voice recording.");
+        } else {
+          onTranscribed(data.text);
+        }
+      } catch {
+        onError("Network error while transcribing audio.");
+      } finally {
+        onStateChange("idle");
+      }
+    },
+    [language, onError, onStateChange, onTranscribed]
+  );
+
   useEffect(() => {
     if (engine !== "whisper") return;
     let active = true;
@@ -353,6 +503,19 @@ export function VoiceRecorderBar({
 
   async function handleCancel() {
     cancelledRef.current = true;
+    onLiveText?.("");
+    if (engine === "live") {
+      cleanupMedia();
+      if (speechRecRef.current) {
+        try {
+          speechRecRef.current.stop();
+        } catch {
+          // ignore
+        }
+      }
+      onStateChange("idle");
+      return;
+    }
     if (engine === "tinyasr") {
       cleanupMedia();
       if (tinyActiveRef.current) {
@@ -372,6 +535,24 @@ export function VoiceRecorderBar({
   }
 
   async function handleFinish() {
+    if (engine === "live") {
+      finishingRef.current = true;
+      cleanupMedia();
+      const rec = speechRecRef.current;
+      if (rec) {
+        try {
+          rec.stop();
+        } catch {
+          // ignore
+        }
+      } else {
+        const finalText = `${liveFinalRef.current} ${liveInterimRef.current}`.trim();
+        onLiveText?.("");
+        if (finalText) onTranscribed(finalText);
+        onStateChange("idle");
+      }
+      return;
+    }
     if (engine === "tinyasr") {
       if (!tinyActiveRef.current) return;
       tinyActiveRef.current = false;
@@ -380,6 +561,7 @@ export function VoiceRecorderBar({
       onStateChange("transcribing");
       await stopTinyAsrSession();
       const finalText = transcriptRef.current.text();
+      onLiveText?.("");
       if (!finalText) {
         onError("No clear speech detected. Speak closer and try again.");
       } else {
@@ -448,7 +630,7 @@ export function VoiceRecorderBar({
           </span>
           <span className="thinking-shimmer-text text-[14px] font-semibold">
             {engine === "tinyasr"
-              ? "Refining with TinyASR…"
+              ? "Polishing transcript…"
               : "Transcribing with Whisper…"}
           </span>
         </div>
@@ -478,9 +660,13 @@ export function VoiceRecorderBar({
           <span className="relative inline-flex h-2 w-2 rounded-full bg-rose-400 shadow-[0_0_10px_rgba(251,113,133,0.9)]" />
         </span>
 
-        {engine === "tinyasr" && liveText ? (
-          <span className="flex-1 truncate text-[14px] font-medium text-white">
+        {engine !== "whisper" && liveText ? (
+          <span className="flex-1 truncate text-[14.5px] font-medium text-white">
             {liveText}
+          </span>
+        ) : engine === "live" ? (
+          <span className="flex-1 text-[14px] text-zinc-300/85">
+            Listening live… speak now
           </span>
         ) : (
           <div

@@ -232,7 +232,8 @@ export default function Home() {
   const [mode, setMode] = useState<string>("normal");
   const [theme, setTheme] = useState<ThemeAccent>("amber");
   const [voiceLang, setVoiceLang] = useState<string>("auto");
-  const [sttEngine, setSttEngine] = useState<SttEngine>("tinyasr");
+  const [sttEngine, setSttEngine] = useState<SttEngine>("live");
+  const [liveTranscript, setLiveTranscript] = useState("");
   const [voiceState, setVoiceState] = useState<VoiceState>("idle");
   const [liveVoiceOpen, setLiveVoiceOpen] = useState(false);
   const [speakingId, setSpeakingId] = useState<string | null>(null);
@@ -1518,6 +1519,19 @@ export default function Home() {
             </div>
           )}
 
+          {/* Live word-by-word transcript preview bubble above composer */}
+          {voiceState === "recording" && liveTranscript && (
+            <div className="animate-message-in mb-2 flex justify-center">
+              <div className="glass-panel max-h-28 w-full overflow-y-auto rounded-2xl border-sky-300/30 px-4 py-2.5 text-[14.5px] leading-relaxed text-white">
+                <span className="mr-2 inline-flex items-center gap-1.5 rounded-full bg-rose-500/20 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-rose-200">
+                  Live
+                </span>
+                {liveTranscript}
+                <span className="orbito-stream-orb" />
+              </div>
+            </div>
+          )}
+
           {hasAttachments && (
             <div className="animate-message-in mb-2 flex flex-wrap items-center gap-2 px-1">
               {attachedImages.map((img) => (
@@ -1595,8 +1609,15 @@ export default function Home() {
               <VoiceRecorderBar
                 engine={sttEngine}
                 language={voiceLang}
-                onTranscribed={handleTranscribedText}
-                onError={handleVoiceError}
+                onLiveText={setLiveTranscript}
+                onTranscribed={(txt) => {
+                  setLiveTranscript("");
+                  handleTranscribedText(txt);
+                }}
+                onError={(err) => {
+                  setLiveTranscript("");
+                  handleVoiceError(err);
+                }}
                 onStateChange={handleVoiceStateChange}
               />
             ) : (
@@ -1700,7 +1721,12 @@ export default function Home() {
           {/* Compact footer with STT engine toggle, language & creator credit */}
           <div className="mt-2.5 flex flex-wrap items-center justify-center gap-2 text-[11.5px] font-medium tracking-wide text-zinc-500">
             <span>
-              {sttEngine === "tinyasr" ? "TinyASR On-Device" : "Whisper Cloud"} · Qwen Vision · PDF &amp; File Q&amp;A
+              {sttEngine === "live"
+                ? "Live Voice"
+                : sttEngine === "tinyasr"
+                  ? "TinyASR On-Device"
+                  : "Whisper Cloud"}{" "}
+              · Qwen Vision · PDF &amp; File Q&amp;A
             </span>
             <span className="text-white/20">·</span>
             <div
@@ -1708,7 +1734,7 @@ export default function Home() {
               role="group"
               aria-label="Speech to text engine"
             >
-              {(["tinyasr", "whisper"] as const).map((eng) => (
+              {(["live", "tinyasr", "whisper"] as const).map((eng) => (
                 <button
                   key={eng}
                   type="button"
@@ -1719,7 +1745,7 @@ export default function Home() {
                       : "text-zinc-400 hover:text-zinc-200"
                   }`}
                 >
-                  {eng === "tinyasr" ? "TinyASR" : "Whisper"}
+                  {eng === "live" ? "Live" : eng === "tinyasr" ? "TinyASR" : "Whisper"}
                 </button>
               ))}
             </div>

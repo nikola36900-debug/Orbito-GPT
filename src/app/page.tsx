@@ -3,10 +3,20 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { AmbientBackdrop } from "@/components/AmbientBackdrop";
 import { CameraModal } from "@/components/CameraModal";
+import { HistoryDrawer } from "@/components/HistoryDrawer";
 import { MessageContent } from "@/components/MessageContent";
 import { OrbitoLogo } from "@/components/OrbitoLogo";
 import { ThinkingOrb } from "@/components/ThinkingOrb";
 import { VoiceRecorderBar } from "@/components/VoiceRecorderPill";
+import {
+  HISTORY_STORAGE_KEY,
+  loadConversations,
+  makeConversationTitle,
+  saveConversations,
+  upsertConversation,
+  type Conversation,
+  type SavedMessage,
+} from "@/lib/chatHistory";
 
 type AttachedImage = {
   id: string;
@@ -27,9 +37,35 @@ type Message = {
   text: string;
   model?: string;
   images?: { name: string; dataUrl: string }[];
+  imageNames?: string[];
   files?: { name: string; size: number }[];
   isError?: boolean;
 };
+
+function toSavedMessages(msgs: Message[]): SavedMessage[] {
+  return msgs.map((m) => ({
+    id: m.id,
+    role: m.role,
+    text: m.text,
+    model: m.model,
+    imageNames:
+      m.imageNames ?? (m.images?.length ? m.images.map((i) => i.name) : undefined),
+    files: m.files,
+    isError: m.isError,
+  }));
+}
+
+function fromSavedMessages(msgs: SavedMessage[]): Message[] {
+  return msgs.map((m) => ({
+    id: m.id,
+    role: m.role,
+    text: m.text,
+    model: m.model,
+    imageNames: m.imageNames,
+    files: m.files,
+    isError: m.isError,
+  }));
+}
 
 type VoiceState = "idle" | "recording" | "transcribing" | "uploading";
 
@@ -163,6 +199,9 @@ function StarterIcon({ name }: { name: (typeof STARTER_PROMPTS)[number]["icon"] 
 export default function Home() {
   const [input, setInput] = useState("");
   const [messages, setMessages] = useState<Message[]>([]);
+  const [conversations, setConversations] = useState<Conversation[]>([]);
+  const [activeChatId, setActiveChatId] = useState<string | null>(null);
+  const [historyOpen, setHistoryOpen] = useState(false);
   const [selectedModel, setSelectedModel] = useState<string>(MODELS[0].id);
   const [voiceLang, setVoiceLang] = useState<string>("auto");
   const [voiceState, setVoiceState] = useState<VoiceState>("idle");
@@ -188,6 +227,64 @@ export default function Home() {
   const toastTimerRef = useRef<number | null>(null);
   const fullStreamTextRef = useRef<string>("");
   const abortRef = useRef<AbortController | null>(null);
+  const activeChatIdRef = useRef<string | null>(null);
+  const conversationsRef = useRef<Conversation[]>([]);
+
+  useEffect(() => {
+    activeChatIdRef.current = activeChatId;
+  }, [activeChatId]);
+
+  useEffect(() => {
+    conversationsRef.current = conversations;
+  }, [conversations]);
+
+  // Load saved chat history on mount & sync live across open tabs
+  useEffect(() => {
+    const initial = loadConversations();
+    setConversations(initial);
+    conversationsRef.current = initial;
+
+    function handleStorage(e: StorageEvent) {
+      if (e.key === HISTORY_STORAGE_KEY) {
+        const latest = loadConversations();
+        setConversations(latest);
+        conversationsRef.current = latest;
+        const currentId = activeChatIdRef.current;
+        if (currentId) {
+          const match = latest.find((c) => c.id === currentId);
+          if (!match) {
+            setActiveChatId(null);
+            setMessages([]);
+          }
+        }
+      }
+    }
+
+    window.addEventListener("storage", handleStorage);
+    return () => window.removeEventListener("storage", handleStorage);
+  }, []);
+
+  const persistMessages = useCallback(
+    (chatId: string, nextMessages: Message[], modelLabel?: string) => {
+      if (nextMessages.length === 0) return;
+      const savedMsgs = toSavedMessages(nextMessages);
+      const existing = conversationsRef.current.find((c) => c.id === chatId);
+      const now = Date.now();
+      const convo: Conversation = {
+        id: chatId,
+        title: makeConversationTitle(savedMsgs),
+        createdAt: existing?.createdAt ?? now,
+        updatedAt: now,
+        model: modelLabel ?? existing?.model,
+        messages: savedMsgs,
+      };
+      const updated = upsertConversation(conversationsRef.current, convo);
+      conversationsRef.current = updated;
+      setConversations(updated);
+      saveConversations(updated);
+    },
+    []
+  );
 
   const isBusy = loading || streamingId !== null;
   const hasMessages = messages.length > 0 || loading;
@@ -412,6 +509,12 @@ export default function Home() {
       }
 
       const priorMessages = baseMessages ?? messages;
+      const chatId = activeChatIdRef.current ?? `chat-${Date.now()}`;
+      if (activeChatIdRef.current !== chatId) {
+        activeChatIdRef.current = chatId;
+        setActiveChatId(chatId);
+      }
+
       const modelForTurn =
         imagesToSend.length > 0 ? "qwen/qwen3.8-27b" : selectedModel;
       const labelForTurn =
@@ -425,13 +528,19 @@ export default function Home() {
           imagesToSend.length > 0
             ? imagesToSend.map((i) => ({ name: i.name, dataUrl: i.dataUrl }))
             : undefined,
+        imageNames:
+          imagesToSend.length > 0
+            ? imagesToSend.map((i) => i.name)
+            : undefined,
         files:
           filesToSend.length > 0
             ? filesToSend.map((f) => ({ name: f.name, size: f.size }))
             : undefined,
       };
 
-      setMessages([...priorMessages, userMsg]);
+      const nextWithUser = [...priorMessages, userMsg];
+      setMessages(nextWithUser);
+      persistMessages(chatId, nextWithUser, labelForTurn);
       setInput("");
       if (!baseMessages) {
         setAttachedImages([]);
@@ -537,6 +646,20 @@ export default function Home() {
                 isError: true,
               },
             ]);
+          } else {
+            persistMessages(
+              chatId,
+              [
+                ...nextWithUser,
+                {
+                  id: aiId,
+                  role: "ai",
+                  text: accumulated,
+                  model: labelForTurn,
+                },
+              ],
+              labelForTurn
+            );
           }
           return;
         }
@@ -547,10 +670,12 @@ export default function Home() {
 
         if (data.reply) {
           const aiId = `a-${Date.now()}`;
-          setMessages((prev) => [
-            ...prev,
+          const finalList: Message[] = [
+            ...nextWithUser,
             { id: aiId, role: "ai", text: data.reply, model: labelForTurn },
-          ]);
+          ];
+          setMessages(finalList);
+          persistMessages(chatId, finalList, labelForTurn);
         } else {
           setMessages((prev) => [
             ...prev,
@@ -581,7 +706,7 @@ export default function Home() {
         inputRef.current?.focus();
       }
     },
-    [attachedFiles, attachedImages, isBusy, messages, selectedModel, activeModel.label]
+    [attachedFiles, attachedImages, isBusy, messages, persistMessages, selectedModel, activeModel.label]
   );
 
   function handleFormSubmit(e: React.FormEvent) {
@@ -592,6 +717,8 @@ export default function Home() {
 
   function handleNewChat() {
     stopStreamingImmediately();
+    activeChatIdRef.current = null;
+    setActiveChatId(null);
     setMessages([]);
     setInput("");
     setAttachedImages([]);
@@ -599,6 +726,40 @@ export default function Home() {
     setStreamingText("");
     setVoiceToast(null);
     inputRef.current?.focus();
+  }
+
+  function handleSelectConversation(id: string) {
+    stopStreamingImmediately();
+    const target = conversationsRef.current.find((c) => c.id === id);
+    if (!target) return;
+    activeChatIdRef.current = target.id;
+    setActiveChatId(target.id);
+    setMessages(fromSavedMessages(target.messages));
+    setAttachedImages([]);
+    setAttachedFiles([]);
+    setVoiceToast(null);
+    window.setTimeout(() => scrollToBottom("auto"), 40);
+  }
+
+  function handleDeleteConversation(id: string) {
+    const updated = conversationsRef.current.filter((c) => c.id !== id);
+    conversationsRef.current = updated;
+    setConversations(updated);
+    saveConversations(updated);
+    if (activeChatIdRef.current === id) {
+      activeChatIdRef.current = null;
+      setActiveChatId(null);
+      setMessages([]);
+    }
+  }
+
+  function handleClearAllConversations() {
+    conversationsRef.current = [];
+    setConversations([]);
+    saveConversations([]);
+    activeChatIdRef.current = null;
+    setActiveChatId(null);
+    setMessages([]);
   }
 
   async function handleCopyMessage(msg: Message) {
@@ -677,6 +838,18 @@ export default function Home() {
         />
       )}
 
+      {/* Cross-tab synced Chat History drawer */}
+      <HistoryDrawer
+        open={historyOpen}
+        conversations={conversations}
+        activeId={activeChatId}
+        onSelect={handleSelectConversation}
+        onDelete={handleDeleteConversation}
+        onClearAll={handleClearAllConversations}
+        onNewChat={handleNewChat}
+        onClose={() => setHistoryOpen(false)}
+      />
+
       {/* Unified hidden input: photos, audio, text/code/CSV/JSON files */}
       <input
         ref={fileInputRef}
@@ -696,20 +869,41 @@ export default function Home() {
       {/* Floating Glass Pill Header */}
       <header className="relative z-20 flex w-full justify-center px-4 pt-4 sm:px-6">
         <div className="glass-pill flex w-full max-w-3xl items-center justify-between gap-2 rounded-full px-3 py-2 sm:px-4">
-          <button
-            type="button"
-            onClick={handleNewChat}
-            className="group flex items-center gap-2.5 rounded-full pr-2 text-left transition focus:outline-none"
-            aria-label="Orbito GPT home"
-          >
-            <span className="relative flex h-8 w-8 items-center justify-center rounded-full bg-white/[0.06] ring-1 ring-white/15 transition group-hover:ring-white/30">
-              <OrbitoLogo size={19} animated={loading} />
-            </span>
-            <span className="flex items-baseline gap-1.5 text-[16px] tracking-tight">
-              <span className="font-bold text-white">Orbito</span>
-              <span className="font-medium text-sky-300/90">GPT</span>
-            </span>
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setHistoryOpen(true)}
+              className="inline-flex items-center gap-1.5 rounded-full border border-white/12 bg-white/[0.05] px-3 py-1.5 text-[12px] font-medium text-zinc-200 transition hover:border-white/25 hover:bg-white/[0.12] hover:text-white active:scale-95"
+              aria-label="Open chat history"
+              title="Chat history (saved locally)"
+            >
+              <svg className="h-3.5 w-3.5 text-sky-300/90" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.95">
+                <circle cx="12" cy="12" r="9" />
+                <path d="M12 7v5l3 2" strokeLinecap="round" strokeLinejoin="round" />
+              </svg>
+              <span className="hidden sm:inline">History</span>
+              {conversations.length > 0 && (
+                <span className="rounded-full bg-white/14 px-1.5 py-0.5 text-[10.5px] font-semibold leading-none tabular-nums text-white">
+                  {conversations.length}
+                </span>
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={handleNewChat}
+              className="group flex items-center gap-2 rounded-full pr-1 text-left transition focus:outline-none"
+              aria-label="Orbito GPT home"
+            >
+              <span className="relative flex h-8 w-8 items-center justify-center rounded-full bg-white/[0.06] ring-1 ring-white/15 transition group-hover:ring-white/30">
+                <OrbitoLogo size={19} animated={loading} />
+              </span>
+              <span className="flex items-baseline gap-1.5 text-[16px] tracking-tight">
+                <span className="font-bold text-white">Orbito</span>
+                <span className="font-medium text-sky-300/90">GPT</span>
+              </span>
+            </button>
+          </div>
 
           <div className="flex items-center gap-2">
             {/* Active model pill */}
@@ -854,7 +1048,7 @@ export default function Home() {
                       key={msg.id}
                       className="animate-message-in flex flex-col items-end gap-2"
                     >
-                      {msg.images && msg.images.length > 0 && (
+                      {msg.images && msg.images.length > 0 ? (
                         <div className="flex flex-wrap justify-end gap-2">
                           {msg.images.map((img, i) => (
                             <img
@@ -865,7 +1059,23 @@ export default function Home() {
                             />
                           ))}
                         </div>
-                      )}
+                      ) : msg.imageNames && msg.imageNames.length > 0 ? (
+                        <div className="flex flex-wrap justify-end gap-1.5">
+                          {msg.imageNames.map((name, i) => (
+                            <div
+                              key={i}
+                              className="inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-white/[0.08] px-3 py-1 text-[12px] font-medium text-zinc-200 backdrop-blur-xl"
+                            >
+                              <svg className="h-3.5 w-3.5 text-orange-300" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9">
+                                <rect x="3" y="3" width="18" height="18" rx="3" />
+                                <circle cx="8.5" cy="8.5" r="1.5" />
+                                <path d="M21 15l-5-5L5 21" strokeLinecap="round" strokeLinejoin="round" />
+                              </svg>
+                              <span className="max-w-[180px] truncate">{name}</span>
+                            </div>
+                          ))}
+                        </div>
+                      ) : null}
                       {msg.files && msg.files.length > 0 && (
                         <div className="flex flex-wrap justify-end gap-1.5">
                           {msg.files.map((f, i) => (
@@ -1250,6 +1460,9 @@ export default function Home() {
               ))}
             </div>
           </div>
+          <p className="mt-1 text-center text-[11px] font-medium tracking-wide text-zinc-500/85">
+            created by P.S.
+          </p>
         </div>
       </footer>
     </div>

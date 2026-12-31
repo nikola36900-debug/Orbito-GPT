@@ -5,15 +5,23 @@ type IncomingTurn = {
   text: string;
 };
 
-const ALLOWED_MODELS = new Set([
+type FileAttachment = {
+  name: string;
+  mimeType?: string;
+  text: string;
+};
+
+const ALLOWED_TEXT_MODELS = new Set([
   "openai/gpt-oss-120b",
   "openai/gpt-oss-20b",
-  "llama-3.3-70b-versatile",
-  "llama-3.1-8b-instant",
+  "qwen/qwen3.8-27b",
 ]);
 
+const VISION_MODEL = "qwen/qwen3.8-27b";
 const DEFAULT_BASE_URL = "https://api.groq.com/openai/v1";
 const DEFAULT_MODEL = process.env.GROQ_MODEL || "openai/gpt-oss-120b";
+const MAX_IMAGES = 3;
+const MAX_FILE_CHARS = 40_000;
 
 export async function POST(req: Request) {
   try {
@@ -29,22 +37,48 @@ export async function POST(req: Request) {
     }
 
     const body = await req.json();
-    const message: string | undefined =
-      typeof body?.message === "string" ? body.message.trim() : undefined;
+    const rawMessage =
+      typeof body?.message === "string" ? body.message.trim() : "";
     const history: IncomingTurn[] = Array.isArray(body?.history)
       ? body.history
       : [];
-    const requestedModel =
-      typeof body?.model === "string" && ALLOWED_MODELS.has(body.model)
-        ? body.model
-        : DEFAULT_MODEL;
 
-    if (!message) {
+    const rawImages: string[] = Array.isArray(body?.images)
+      ? body.images
+          .filter(
+            (u: unknown): u is string =>
+              typeof u === "string" &&
+              (u.startsWith("data:image/") || u.startsWith("https://"))
+          )
+          .slice(0, MAX_IMAGES)
+      : [];
+
+    const rawFiles: FileAttachment[] = Array.isArray(body?.files)
+      ? body.files
+          .filter(
+            (f: unknown): f is FileAttachment =>
+              Boolean(f) &&
+              typeof (f as FileAttachment).name === "string" &&
+              typeof (f as FileAttachment).text === "string"
+          )
+          .slice(0, 4)
+      : [];
+
+    if (!rawMessage && rawImages.length === 0 && rawFiles.length === 0) {
       return NextResponse.json(
-        { error: "Message is required" },
+        { error: "Please enter a message or attach a photo or file." },
         { status: 400 }
       );
     }
+
+    const hasImages = rawImages.length > 0;
+    const requestedModel =
+      typeof body?.model === "string" && ALLOWED_TEXT_MODELS.has(body.model)
+        ? body.model
+        : DEFAULT_MODEL;
+
+    // Auto-route to Groq's native multimodal vision model when photos are attached
+    const modelToUse = hasImages ? VISION_MODEL : requestedModel;
 
     const baseUrl = (process.env.OPENAI_BASE_URL || DEFAULT_BASE_URL).replace(
       /\/+$/,
@@ -59,32 +93,63 @@ export async function POST(req: Request) {
           typeof t.text === "string" &&
           t.text.trim().length > 0
       )
-      .slice(-16)
+      .slice(-14)
       .map((t) => ({
         role: t.role === "user" ? "user" : "assistant",
         content: t.text,
       }));
 
+    // Build combined user text including any uploaded text/code/data file contents
+    let userText = rawMessage;
+    if (rawFiles.length > 0) {
+      let remaining = MAX_FILE_CHARS;
+      const fileSections = rawFiles.map((f) => {
+        const snippet =
+          f.text.length > remaining
+            ? `${f.text.slice(0, remaining)}\n...[truncated]`
+            : f.text;
+        remaining = Math.max(0, remaining - snippet.length);
+        return `--- Attached File: ${f.name} ---\n${snippet}\n--- End of ${f.name} ---`;
+      });
+      const defaultFilePrompt =
+        "Please analyze the attached file(s) clearly and summarize the key points, findings, or issues.";
+      userText = `${fileSections.join("\n\n")}\n\nUser Question: ${
+        rawMessage || defaultFilePrompt
+      }`;
+    } else if (!userText && hasImages) {
+      userText =
+        "Analyze this image thoroughly. Describe what you see, extract any important text (OCR), and explain key details clearly.";
+    }
+
+    const userMessageContent = hasImages
+      ? [
+          { type: "text", text: userText },
+          ...rawImages.map((url) => ({
+            type: "image_url",
+            image_url: { url },
+          })),
+        ]
+      : userText;
+
     const payload: Record<string, unknown> = {
-      model: requestedModel,
+      model: modelToUse,
       messages: [
         {
           role: "system",
           content:
-            "You are Orbito GPT, a helpful, concise, and friendly AI assistant.",
+            "You are Orbito GPT, a helpful, sharp multimodal AI assistant. You understand text, voice transcripts, photos (including OCR, diagrams, and charts), and uploaded files. Be clear, structured, and accurate. Reply in the same language the user uses (including English, Hindi, or Hinglish).",
         },
         ...priorMessages,
-        { role: "user", content: message },
+        { role: "user", content: userMessageContent },
       ],
-      temperature: 1,
+      temperature: hasImages ? 0.6 : 1,
       max_completion_tokens: 2048,
       top_p: 1,
       stream: true,
       stop: null,
     };
 
-    // reasoning_effort matches Groq's GPT-OSS snippet; only attach for gpt-oss models
-    if (requestedModel.startsWith("openai/gpt-oss-")) {
+    if (modelToUse.startsWith("openai/gpt-oss-")) {
       payload.reasoning_effort = "medium";
     }
 
@@ -137,7 +202,7 @@ export async function POST(req: Request) {
                   controller.enqueue(encoder.encode(content));
                 }
               } catch {
-                // Skip partial/non-JSON keepalive lines
+                // Ignore keepalive or partial lines
               }
             }
           }
@@ -155,7 +220,7 @@ export async function POST(req: Request) {
       headers: {
         "Content-Type": "text/plain; charset=utf-8",
         "Cache-Control": "no-cache, no-transform",
-        "X-Model-Used": requestedModel,
+        "X-Model-Used": modelToUse,
       },
     });
   } catch (error) {

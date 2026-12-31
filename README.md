@@ -1,6 +1,11 @@
-# Orbito GPT (Groq OpenAI-Compatible Chat)
+# Orbito GPT (Multimodal Voice · Vision · Files)
 
-A separate Next.js glassmorphism AI chatbot powered by **Groq's OpenAI-compatible API** (`https://api.groq.com/openai/v1/chat/completions`), featuring the **Urbanist** font, pill-set glassmorphism UI, animated Orbito logo, and ChatGPT-style thinking & streaming animations.
+A Next.js glassmorphism AI assistant powered by **Groq's OpenAI-compatible API**, featuring:
+
+- **Voice-to-Text (`whisper-large-v3-turbo`):** Live microphone recording with reactive audio waveform, language pills (`Auto`, `EN`, `HI` — supports English, Hindi, Hinglish & 90+ languages), plus audio file upload (`.mp3`, `.wav`, `.m4a`, `.ogg`, `.webm`, `.flac`).
+- **Photo Analyzer & Live Camera (`qwen/qwen3.8-27b`):** Upload photos (up to 3, auto-compressed) or capture directly from your phone/laptop camera for visual Q&A, OCR, charts, and diagram analysis.
+- **File Analysis:** Upload or drag-and-drop text, Markdown, CSV, JSON, logs, or source code files to summarize, debug, or ask questions.
+- **Ultra-fast Streaming Chat (`openai/gpt-oss-120b`, `openai/gpt-oss-20b`, `qwen/qwen3.8-27b`):** Real token-by-token SSE streaming, rotating cyan thinking indicator, and sleek **Urbanist** pill-set glassmorphism UI.
 
 ## Local Setup
 
@@ -8,12 +13,11 @@ A separate Next.js glassmorphism AI chatbot powered by **Groq's OpenAI-compatibl
    ```bash
    npm install
    ```
-2. Create `.env.local` in this folder and add your Groq API key (from https://console.groq.com/keys):
+2. Create `.env.local` in this folder:
    ```env
    GROQ_API_KEY=gsk_your_key_here
    ```
-   *(You can also point it at OpenAI or xAI Grok by setting `OPENAI_BASE_URL` and `OPENAI_API_KEY`.)*
-3. Run the dev server (runs on port `3001` so it won't conflict with Orbito chat on `3000`):
+3. Start the dev server:
    ```bash
    npm run dev
    ```
@@ -21,13 +25,6 @@ A separate Next.js glassmorphism AI chatbot powered by **Groq's OpenAI-compatibl
 
 ## Deploy to Vercel
 
-1. Push this folder to a GitHub repo (or upload without `node_modules`, `.next`, or `.env.local`).
-2. Add **`GROQ_API_KEY`** under **Project Settings → Environment Variables**.
+1. Push to GitHub and import into Vercel.
+2. Add **`GROQ_API_KEY`** under **Settings → Environment Variables**.
 3. Deploy (or redeploy after adding the variable).
-
-## Supported Models (switchable in UI)
-
-- `openai/gpt-oss-120b` (default)
-- `openai/gpt-oss-20b`
-- `llama-3.3-70b-versatile`
-- `llama-3.1-8b-instant`

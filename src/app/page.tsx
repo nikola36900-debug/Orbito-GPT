@@ -3,6 +3,7 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { AmbientBackdrop } from "@/components/AmbientBackdrop";
 import { CameraModal } from "@/components/CameraModal";
+import { HandsFreeVoiceModal } from "@/components/HandsFreeVoiceModal";
 import { HistoryDrawer } from "@/components/HistoryDrawer";
 import { MessageContent } from "@/components/MessageContent";
 import { OrbitoLogo } from "@/components/OrbitoLogo";
@@ -10,13 +11,21 @@ import { ThinkingOrb } from "@/components/ThinkingOrb";
 import { VoiceRecorderBar } from "@/components/VoiceRecorderPill";
 import {
   HISTORY_STORAGE_KEY,
+  THEME_STORAGE_KEY,
+  downloadTextFile,
+  formatConversationMarkdown,
+  formatConversationTxt,
   loadConversations,
+  loadTheme,
   makeConversationTitle,
   saveConversations,
+  saveTheme,
   upsertConversation,
   type Conversation,
   type SavedMessage,
+  type ThemeAccent,
 } from "@/lib/chatHistory";
+import { speakText, stopSpeaking } from "@/lib/ttsPlayer";
 
 type AttachedImage = {
   id: string;
@@ -28,6 +37,7 @@ type AttachedFile = {
   id: string;
   name: string;
   size: number;
+  pages?: number;
   text: string;
 };
 
@@ -36,43 +46,33 @@ type Message = {
   role: "user" | "ai";
   text: string;
   model?: string;
+  reasoning?: string;
+  thoughtMs?: number;
   images?: { name: string; dataUrl: string }[];
   imageNames?: string[];
   files?: { name: string; size: number }[];
   isError?: boolean;
 };
 
-function toSavedMessages(msgs: Message[]): SavedMessage[] {
-  return msgs.map((m) => ({
-    id: m.id,
-    role: m.role,
-    text: m.text,
-    model: m.model,
-    imageNames:
-      m.imageNames ?? (m.images?.length ? m.images.map((i) => i.name) : undefined),
-    files: m.files,
-    isError: m.isError,
-  }));
-}
-
-function fromSavedMessages(msgs: SavedMessage[]): Message[] {
-  return msgs.map((m) => ({
-    id: m.id,
-    role: m.role,
-    text: m.text,
-    model: m.model,
-    imageNames: m.imageNames,
-    files: m.files,
-    isError: m.isError,
-  }));
-}
-
 type VoiceState = "idle" | "recording" | "transcribing" | "uploading";
+
+interface BeforeInstallPromptEvent extends Event {
+  prompt: () => Promise<void>;
+  userChoice: Promise<{ outcome: "accepted" | "dismissed" }>;
+}
 
 const MODELS = [
   { id: "openai/gpt-oss-120b", label: "GPT-OSS 120B", short: "120B" },
   { id: "openai/gpt-oss-20b", label: "GPT-OSS 20B", short: "20B" },
   { id: "qwen/qwen3.8-27b", label: "Qwen 3.8 Vision", short: "Vision" },
+] as const;
+
+const MODES = [
+  { id: "normal", label: "Normal" },
+  { id: "coder", label: "Coder" },
+  { id: "teacher", label: "Teacher" },
+  { id: "translator", label: "Translator" },
+  { id: "concise", label: "Concise" },
 ] as const;
 
 const VOICE_LANGS = [
@@ -88,8 +88,9 @@ const STARTER_PROMPTS = [
     icon: "sparkles",
   },
   {
-    label: "Write code",
-    prompt: "Write a clean TypeScript fetch wrapper with retry and timeout support.",
+    label: "Build HTML card",
+    prompt:
+      "Create a sleek standalone HTML glassmorphism weather card with soft glow and hover animation.",
     icon: "code",
   },
   {
@@ -99,7 +100,7 @@ const STARTER_PROMPTS = [
     icon: "camera",
   },
   {
-    label: "Analyze file",
+    label: "Analyze PDF / file",
     action: "file" as const,
     prompt: "",
     icon: "file",
@@ -108,8 +109,37 @@ const STARTER_PROMPTS = [
 
 const MAX_IMAGES = 3;
 const MAX_FILES = 4;
-const MAX_TEXT_FILE_BYTES = 2 * 1024 * 1024; // 2 MB for text/code files
+const MAX_TEXT_FILE_BYTES = 2 * 1024 * 1024;
 const MAX_FILE_CHARS = 40_000;
+
+function toSavedMessages(msgs: Message[]): SavedMessage[] {
+  return msgs.map((m) => ({
+    id: m.id,
+    role: m.role,
+    text: m.text,
+    model: m.model,
+    reasoning: m.reasoning,
+    thoughtMs: m.thoughtMs,
+    imageNames:
+      m.imageNames ?? (m.images?.length ? m.images.map((i) => i.name) : undefined),
+    files: m.files,
+    isError: m.isError,
+  }));
+}
+
+function fromSavedMessages(msgs: SavedMessage[]): Message[] {
+  return msgs.map((m) => ({
+    id: m.id,
+    role: m.role,
+    text: m.text,
+    model: m.model,
+    reasoning: m.reasoning,
+    thoughtMs: m.thoughtMs,
+    imageNames: m.imageNames,
+    files: m.files,
+    isError: m.isError,
+  }));
+}
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -117,10 +147,6 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-/**
- * Compresses & resizes uploaded images cleanly so Vercel's 4.5 MB payload limit
- * is never exceeded while preserving crisp text for OCR/vision analysis.
- */
 async function compressImageToDataUrl(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -142,8 +168,7 @@ async function compressImageToDataUrl(file: File): Promise<string> {
           return;
         }
         ctx.drawImage(img, 0, 0, w, h);
-        const out = canvas.toDataURL("image/jpeg", 0.84);
-        resolve(out);
+        resolve(canvas.toDataURL("image/jpeg", 0.84));
       };
       img.src = String(reader.result);
     };
@@ -203,19 +228,26 @@ export default function Home() {
   const [activeChatId, setActiveChatId] = useState<string | null>(null);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [selectedModel, setSelectedModel] = useState<string>(MODELS[0].id);
+  const [mode, setMode] = useState<string>("normal");
+  const [theme, setTheme] = useState<ThemeAccent>("amber");
   const [voiceLang, setVoiceLang] = useState<string>("auto");
   const [voiceState, setVoiceState] = useState<VoiceState>("idle");
+  const [liveVoiceOpen, setLiveVoiceOpen] = useState(false);
+  const [speakingId, setSpeakingId] = useState<string | null>(null);
+  const [expandedThoughts, setExpandedThoughts] = useState<Record<string, boolean>>({});
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editingText, setEditingText] = useState("");
   const [attachedImages, setAttachedImages] = useState<AttachedImage[]>([]);
   const [attachedFiles, setAttachedFiles] = useState<AttachedFile[]>([]);
   const [cameraOpen, setCameraOpen] = useState(false);
   const [draggingOver, setDraggingOver] = useState(false);
+  const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null);
   const [voiceToast, setVoiceToast] = useState<{
     kind: "ok" | "error";
     text: string;
   } | null>(null);
   const [loading, setLoading] = useState(false);
   const [streamingId, setStreamingId] = useState<string | null>(null);
-  const [streamingText, setStreamingText] = useState("");
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [showScrollBtn, setShowScrollBtn] = useState(false);
 
@@ -223,9 +255,7 @@ export default function Home() {
   const bottomRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const streamTimerRef = useRef<number | null>(null);
   const toastTimerRef = useRef<number | null>(null);
-  const fullStreamTextRef = useRef<string>("");
   const abortRef = useRef<AbortController | null>(null);
   const activeChatIdRef = useRef<string | null>(null);
   const conversationsRef = useRef<Conversation[]>([]);
@@ -238,11 +268,20 @@ export default function Home() {
     conversationsRef.current = conversations;
   }, [conversations]);
 
-  // Load saved chat history on mount & sync live across open tabs
+  // Apply theme accent attribute on <html>
+  useEffect(() => {
+    document.documentElement.setAttribute("data-theme", theme);
+  }, [theme]);
+
+  // Load saved history, theme, cross-tab storage sync, and PWA install prompt
   useEffect(() => {
     const initial = loadConversations();
     setConversations(initial);
     conversationsRef.current = initial;
+
+    const savedTheme = loadTheme();
+    setTheme(savedTheme);
+    document.documentElement.setAttribute("data-theme", savedTheme);
 
     function handleStorage(e: StorageEvent) {
       if (e.key === HISTORY_STORAGE_KEY) {
@@ -250,18 +289,30 @@ export default function Home() {
         setConversations(latest);
         conversationsRef.current = latest;
         const currentId = activeChatIdRef.current;
-        if (currentId) {
-          const match = latest.find((c) => c.id === currentId);
-          if (!match) {
-            setActiveChatId(null);
-            setMessages([]);
-          }
+        if (currentId && !latest.find((c) => c.id === currentId)) {
+          setActiveChatId(null);
+          setMessages([]);
         }
+      }
+      if (e.key === THEME_STORAGE_KEY) {
+        const t = loadTheme();
+        setTheme(t);
+        document.documentElement.setAttribute("data-theme", t);
       }
     }
 
+    function handleBeforeInstall(e: Event) {
+      e.preventDefault();
+      setInstallPrompt(e as BeforeInstallPromptEvent);
+    }
+
     window.addEventListener("storage", handleStorage);
-    return () => window.removeEventListener("storage", handleStorage);
+    window.addEventListener("beforeinstallprompt", handleBeforeInstall);
+    return () => {
+      window.removeEventListener("storage", handleStorage);
+      window.removeEventListener("beforeinstallprompt", handleBeforeInstall);
+      stopSpeaking();
+    };
   }, []);
 
   const persistMessages = useCallback(
@@ -288,8 +339,7 @@ export default function Home() {
 
   const isBusy = loading || streamingId !== null;
   const hasMessages = messages.length > 0 || loading;
-  const hasAttachments =
-    attachedImages.length > 0 || attachedFiles.length > 0;
+  const hasAttachments = attachedImages.length > 0 || attachedFiles.length > 0;
   const activeModel = MODELS.find((m) => m.id === selectedModel) ?? MODELS[0];
   const effectiveModelLabel =
     attachedImages.length > 0 ? "Qwen 3.8 Vision" : activeModel.label;
@@ -317,13 +367,10 @@ export default function Home() {
     if (messages.length > 0 || loading) {
       scrollToBottom(streamingId ? "auto" : "smooth");
     }
-  }, [messages, loading, streamingText, streamingId, scrollToBottom]);
+  }, [messages, loading, streamingId, scrollToBottom]);
 
   useEffect(() => {
     return () => {
-      if (streamTimerRef.current !== null) {
-        window.clearInterval(streamTimerRef.current);
-      }
       if (toastTimerRef.current !== null) {
         window.clearTimeout(toastTimerRef.current);
       }
@@ -331,21 +378,63 @@ export default function Home() {
     };
   }, []);
 
-  const stopStreamingImmediately = useCallback(() => {
-    if (streamTimerRef.current !== null) {
-      window.clearInterval(streamTimerRef.current);
-      streamTimerRef.current = null;
+  function handleThemeChange(next: ThemeAccent) {
+    setTheme(next);
+    saveTheme(next);
+    document.documentElement.setAttribute("data-theme", next);
+  }
+
+  async function handleInstallPwa() {
+    if (!installPrompt) return;
+    await installPrompt.prompt();
+    const choice = await installPrompt.userChoice;
+    if (choice.outcome === "accepted") {
+      setInstallPrompt(null);
+      showToast("ok", "Orbito GPT installed!");
     }
+  }
+
+  function handleExportActive(fmt: "md" | "txt" | "pdf") {
+    if (messages.length === 0) return;
+    const saved = toSavedMessages(messages);
+    const title = makeConversationTitle(saved);
+    const slug = title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "orbito-chat";
+
+    if (fmt === "pdf") {
+      window.setTimeout(() => window.print(), 120);
+      return;
+    }
+    if (fmt === "md") {
+      downloadTextFile(`${slug}.md`, formatConversationMarkdown(title, saved), "text/markdown");
+      showToast("ok", "Exported Markdown");
+      return;
+    }
+    downloadTextFile(`${slug}.txt`, formatConversationTxt(title, saved), "text/plain");
+    showToast("ok", "Exported TXT");
+  }
+
+  const stopStreamingImmediately = useCallback(() => {
     if (abortRef.current) {
       abortRef.current.abort();
       abortRef.current = null;
     }
-    if (streamingId) {
-      setStreamingText(fullStreamTextRef.current);
-      setStreamingId(null);
-    }
+    setStreamingId(null);
     setLoading(false);
-  }, [streamingId]);
+  }, []);
+
+  const handleToggleSpeak = useCallback(
+    async (msg: Message) => {
+      if (speakingId === msg.id) {
+        stopSpeaking();
+        setSpeakingId(null);
+        return;
+      }
+      setSpeakingId(msg.id);
+      await speakText(msg.text, "autumn");
+      setSpeakingId((cur) => (cur === msg.id ? null : cur));
+    },
+    [speakingId]
+  );
 
   const handleTranscribedText = useCallback(
     (text: string) => {
@@ -357,16 +446,12 @@ export default function Home() {
   );
 
   const handleVoiceError = useCallback(
-    (msg: string) => {
-      showToast("error", msg);
-    },
+    (msg: string) => showToast("error", msg),
     [showToast]
   );
 
   const handleVoiceStateChange = useCallback(
-    (state: "idle" | "recording" | "transcribing") => {
-      setVoiceState(state);
-    },
+    (state: "idle" | "recording" | "transcribing") => setVoiceState(state),
     []
   );
 
@@ -376,14 +461,9 @@ export default function Home() {
       try {
         const form = new FormData();
         form.append("audio", file);
-        if (voiceLang !== "auto") {
-          form.append("language", voiceLang);
-        }
+        if (voiceLang !== "auto") form.append("language", voiceLang);
 
-        const res = await fetch("/api/transcribe", {
-          method: "POST",
-          body: form,
-        });
+        const res = await fetch("/api/transcribe", { method: "POST", body: form });
         const data = await res.json().catch(() => null);
         if (!res.ok || !data?.text) {
           showToast("error", data?.error || "Could not transcribe audio file.");
@@ -397,6 +477,45 @@ export default function Home() {
       }
     },
     [handleTranscribedText, showToast, voiceLang]
+  );
+
+  const processPdfFile = useCallback(
+    async (file: File) => {
+      setVoiceState("uploading");
+      try {
+        const form = new FormData();
+        form.append("file", file);
+        const res = await fetch("/api/extract-pdf", { method: "POST", body: form });
+        const data = await res.json().catch(() => null);
+        if (!res.ok || !data?.text) {
+          showToast("error", data?.error || "Could not extract text from PDF.");
+        } else {
+          setAttachedFiles((prev) =>
+            prev.length >= MAX_FILES
+              ? prev
+              : [
+                  ...prev,
+                  {
+                    id: `pdf-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                    name: file.name,
+                    size: file.size,
+                    pages: data.pages,
+                    text: data.text,
+                  },
+                ]
+          );
+          showToast(
+            "ok",
+            `PDF ready (${data.pages} ${data.pages === 1 ? "page" : "pages"})`
+          );
+        }
+      } catch {
+        showToast("error", "Network error while reading PDF.");
+      } finally {
+        setVoiceState("idle");
+      }
+    },
+    [showToast]
   );
 
   const processFilesList = useCallback(
@@ -424,24 +543,25 @@ export default function Home() {
                     },
                   ]
             );
-            showToast("ok", `Photo ready · auto-using Qwen 3.8 Vision`);
+            showToast("ok", "Photo ready · auto-using Qwen 3.8 Vision");
           } catch {
             showToast("error", `Could not read image "${file.name}".`);
           }
         } else if (isAudioFile(file)) {
           await processAudioFile(file);
         } else if (/\.pdf$/i.test(file.name)) {
-          showToast(
-            "error",
-            "Tip: take a quick screenshot/photo of a PDF page for instant Vision analysis, or upload .txt/.md/.csv/.json/code files."
-          );
+          if (attachedFiles.length >= MAX_FILES) {
+            showToast("error", `You can attach up to ${MAX_FILES} files.`);
+            continue;
+          }
+          await processPdfFile(file);
         } else {
           if (attachedFiles.length >= MAX_FILES) {
             showToast("error", `You can attach up to ${MAX_FILES} files.`);
             continue;
           }
           if (file.size > MAX_TEXT_FILE_BYTES) {
-            showToast("error", `"${file.name}" is too large (max 2 MB for text/code files).`);
+            showToast("error", `"${file.name}" is too large (max 2 MB).`);
             continue;
           }
           try {
@@ -449,11 +569,10 @@ export default function Home() {
             if (raw.includes("\u0000")) {
               showToast(
                 "error",
-                `"${file.name}" looks binary. Attach photos, audio, or text/code/CSV/JSON files.`
+                `"${file.name}" looks binary. Use photos, PDFs, audio, or text/code files.`
               );
               continue;
             }
-            const clipped = raw.slice(0, MAX_FILE_CHARS);
             setAttachedFiles((prev) =>
               prev.length >= MAX_FILES
                 ? prev
@@ -463,7 +582,7 @@ export default function Home() {
                       id: `file-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
                       name: file.name,
                       size: file.size,
-                      text: clipped,
+                      text: raw.slice(0, MAX_FILE_CHARS),
                     },
                   ]
             );
@@ -475,21 +594,22 @@ export default function Home() {
       }
       window.setTimeout(() => inputRef.current?.focus(), 60);
     },
-    [attachedFiles.length, attachedImages.length, isBusy, isVoiceActive, processAudioFile, showToast]
+    [
+      attachedFiles.length,
+      attachedImages.length,
+      isBusy,
+      isVoiceActive,
+      processAudioFile,
+      processPdfFile,
+      showToast,
+    ]
   );
 
   function handleCameraCapture(dataUrl: string, name: string) {
     setAttachedImages((prev) =>
       prev.length >= MAX_IMAGES
         ? prev
-        : [
-            ...prev,
-            {
-              id: `cam-${Date.now()}`,
-              name,
-              dataUrl,
-            },
-          ]
+        : [...prev, { id: `cam-${Date.now()}`, name, dataUrl }]
     );
     showToast("ok", "Photo captured · ask anything or hit Send");
     window.setTimeout(() => inputRef.current?.focus(), 80);
@@ -529,9 +649,7 @@ export default function Home() {
             ? imagesToSend.map((i) => ({ name: i.name, dataUrl: i.dataUrl }))
             : undefined,
         imageNames:
-          imagesToSend.length > 0
-            ? imagesToSend.map((i) => i.name)
-            : undefined,
+          imagesToSend.length > 0 ? imagesToSend.map((i) => i.name) : undefined,
         files:
           filesToSend.length > 0
             ? filesToSend.map((f) => ({ name: f.name, size: f.size }))
@@ -547,6 +665,7 @@ export default function Home() {
         setAttachedFiles([]);
       }
       setLoading(true);
+      const startedAt = Date.now();
 
       const controller = new AbortController();
       abortRef.current = controller;
@@ -558,7 +677,11 @@ export default function Home() {
             role: m.role,
             text:
               m.text ||
-              (m.images?.length ? "[Shared photo]" : m.files?.length ? "[Shared file]" : ""),
+              (m.imageNames?.length
+                ? "[Shared photo]"
+                : m.files?.length
+                  ? "[Shared file]"
+                  : ""),
           }));
 
         const res = await fetch("/api/chat", {
@@ -568,13 +691,14 @@ export default function Home() {
             message: userMessage,
             history: historyPayload,
             model: modelForTurn,
+            mode,
             images: imagesToSend.map((i) => i.dataUrl),
             files: filesToSend.map((f) => ({ name: f.name, text: f.text })),
           }),
           signal: controller.signal,
         });
 
-        if (!res.ok) {
+        if (!res.ok || !res.body) {
           const errJson = await res.json().catch(() => null);
           setLoading(false);
           abortRef.current = null;
@@ -583,114 +707,98 @@ export default function Home() {
             {
               id: `e-${Date.now()}`,
               role: "ai",
-              text:
-                errJson?.error ||
-                "Something went wrong while generating a reply.",
+              text: errJson?.error || "Something went wrong.",
               isError: true,
             },
           ]);
           return;
         }
 
-        const contentType = res.headers.get("content-type") || "";
-        if (contentType.includes("text/plain") && res.body) {
-          const aiId = `a-${Date.now()}`;
-          const reader = res.body.getReader();
-          const decoder = new TextDecoder();
-          let accumulated = "";
-          let inserted = false;
+        const aiId = `a-${Date.now()}`;
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+        let accContent = "";
+        let accReasoning = "";
+        let inserted = false;
+        let thoughtMs: number | undefined;
 
-          while (true) {
-            const { value, done } = await reader.read();
-            if (done) break;
-            const chunk = decoder.decode(value, { stream: true });
-            if (!chunk) continue;
-            accumulated += chunk;
-            fullStreamTextRef.current = accumulated;
-
-            if (!inserted) {
-              inserted = true;
-              setLoading(false);
-              setStreamingId(aiId);
-              setStreamingText(accumulated);
-              setMessages((prev) => [
-                ...prev,
-                {
-                  id: aiId,
-                  role: "ai",
-                  text: accumulated,
-                  model: labelForTurn,
-                },
-              ]);
-            } else {
-              setStreamingText(accumulated);
-              setMessages((prev) =>
-                prev.map((m) =>
-                  m.id === aiId ? { ...m, text: accumulated } : m
-                )
-              );
-            }
-          }
-
-          abortRef.current = null;
-          setLoading(false);
-          setStreamingId(null);
-
+        const syncAssistantMsg = () => {
+          const aiMsg: Message = {
+            id: aiId,
+            role: "ai",
+            text: accContent,
+            model: labelForTurn,
+            reasoning: accReasoning || undefined,
+            thoughtMs,
+          };
           if (!inserted) {
-            setMessages((prev) => [
-              ...prev,
-              {
-                id: `e-${Date.now()}`,
-                role: "ai",
-                text: "Empty response received from model.",
-                isError: true,
-              },
-            ]);
+            inserted = true;
+            setLoading(false);
+            setStreamingId(aiId);
+            setMessages([...nextWithUser, aiMsg]);
           } else {
-            persistMessages(
-              chatId,
-              [
-                ...nextWithUser,
-                {
-                  id: aiId,
-                  role: "ai",
-                  text: accumulated,
-                  model: labelForTurn,
-                },
-              ],
-              labelForTurn
+            setMessages((prev) =>
+              prev.map((m) => (m.id === aiId ? aiMsg : m))
             );
           }
-          return;
+        };
+
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split("\n");
+          buffer = lines.pop() ?? "";
+
+          for (const rawLine of lines) {
+            const line = rawLine.trim();
+            if (!line) continue;
+            try {
+              const evt = JSON.parse(line) as { t: string; v: string };
+              if (evt.t === "r" && evt.v) {
+                accReasoning += evt.v;
+                syncAssistantMsg();
+              } else if (evt.t === "c" && evt.v) {
+                if (thoughtMs === undefined && accReasoning) {
+                  thoughtMs = Date.now() - startedAt;
+                }
+                accContent += evt.v;
+                syncAssistantMsg();
+              }
+            } catch {
+              // ignore
+            }
+          }
         }
 
-        const data = await res.json();
-        setLoading(false);
         abortRef.current = null;
+        setLoading(false);
+        setStreamingId(null);
 
-        if (data.reply) {
-          const aiId = `a-${Date.now()}`;
-          const finalList: Message[] = [
-            ...nextWithUser,
-            { id: aiId, role: "ai", text: data.reply, model: labelForTurn },
-          ];
-          setMessages(finalList);
-          persistMessages(chatId, finalList, labelForTurn);
-        } else {
+        if (!accContent && !accReasoning) {
           setMessages((prev) => [
             ...prev,
             {
               id: `e-${Date.now()}`,
               role: "ai",
-              text: data.error || "Something went wrong.",
+              text: "Empty response received from model.",
               isError: true,
             },
           ]);
+        } else {
+          const finalMsg: Message = {
+            id: aiId,
+            role: "ai",
+            text: accContent,
+            model: labelForTurn,
+            reasoning: accReasoning || undefined,
+            thoughtMs: thoughtMs ?? (accReasoning ? Date.now() - startedAt : undefined),
+          };
+          persistMessages(chatId, [...nextWithUser, finalMsg], labelForTurn);
         }
       } catch (err) {
-        if ((err as Error).name === "AbortError") {
-          return;
-        }
+        if ((err as Error).name === "AbortError") return;
         setLoading(false);
         abortRef.current = null;
         setMessages((prev) => [
@@ -706,7 +814,39 @@ export default function Home() {
         inputRef.current?.focus();
       }
     },
-    [attachedFiles, attachedImages, isBusy, messages, persistMessages, selectedModel, activeModel.label]
+    [
+      attachedFiles,
+      attachedImages,
+      isBusy,
+      messages,
+      mode,
+      persistMessages,
+      selectedModel,
+      activeModel.label,
+    ]
+  );
+
+  const handleLiveVoiceTurn = useCallback(
+    (userText: string, aiText: string) => {
+      const chatId = activeChatIdRef.current ?? `chat-${Date.now()}`;
+      if (activeChatIdRef.current !== chatId) {
+        activeChatIdRef.current = chatId;
+        setActiveChatId(chatId);
+      }
+      const userMsg: Message = { id: `u-${Date.now()}`, role: "user", text: userText };
+      const aiMsg: Message = {
+        id: `a-${Date.now() + 1}`,
+        role: "ai",
+        text: aiText,
+        model: activeModel.label,
+      };
+      setMessages((prev) => {
+        const next = [...prev, userMsg, aiMsg];
+        persistMessages(chatId, next, activeModel.label);
+        return next;
+      });
+    },
+    [activeModel.label, persistMessages]
   );
 
   function handleFormSubmit(e: React.FormEvent) {
@@ -717,19 +857,24 @@ export default function Home() {
 
   function handleNewChat() {
     stopStreamingImmediately();
+    stopSpeaking();
+    setSpeakingId(null);
+    setEditingId(null);
     activeChatIdRef.current = null;
     setActiveChatId(null);
     setMessages([]);
     setInput("");
     setAttachedImages([]);
     setAttachedFiles([]);
-    setStreamingText("");
     setVoiceToast(null);
     inputRef.current?.focus();
   }
 
   function handleSelectConversation(id: string) {
     stopStreamingImmediately();
+    stopSpeaking();
+    setSpeakingId(null);
+    setEditingId(null);
     const target = conversationsRef.current.find((c) => c.id === id);
     if (!target) return;
     activeChatIdRef.current = target.id;
@@ -762,13 +907,22 @@ export default function Home() {
     setMessages([]);
   }
 
+  function handleSaveEdit(msgIdx: number) {
+    const trimmed = editingText.trim();
+    if (!trimmed || isBusy) return;
+    const prior = messages.slice(0, msgIdx);
+    setEditingId(null);
+    setEditingText("");
+    void submitPrompt(trimmed, prior);
+  }
+
   async function handleCopyMessage(msg: Message) {
     try {
       await navigator.clipboard.writeText(msg.text);
       setCopiedId(msg.id);
       window.setTimeout(() => setCopiedId(null), 1600);
     } catch {
-      // Clipboard unavailable
+      // ignore
     }
   }
 
@@ -789,48 +943,40 @@ export default function Home() {
     setShowScrollBtn(distance > 160);
   }
 
-  function handleDragOver(e: React.DragEvent) {
-    e.preventDefault();
-    if (!draggingOver) setDraggingOver(true);
-  }
-
-  function handleDragLeave(e: React.DragEvent) {
-    if (e.currentTarget.contains(e.relatedTarget as Node)) return;
-    setDraggingOver(false);
-  }
-
-  function handleDrop(e: React.DragEvent) {
-    e.preventDefault();
-    setDraggingOver(false);
-    if (e.dataTransfer?.files?.length) {
-      void processFilesList(e.dataTransfer.files);
-    }
-  }
-
   return (
     <div
       className="relative flex h-dvh flex-col overflow-hidden bg-[#040406] font-sans text-zinc-100"
-      onDragOver={handleDragOver}
-      onDragLeave={handleDragLeave}
-      onDrop={handleDrop}
+      onDragOver={(e) => {
+        e.preventDefault();
+        if (!draggingOver) setDraggingOver(true);
+      }}
+      onDragLeave={(e) => {
+        if (e.currentTarget.contains(e.relatedTarget as Node)) return;
+        setDraggingOver(false);
+      }}
+      onDrop={(e) => {
+        e.preventDefault();
+        setDraggingOver(false);
+        if (e.dataTransfer?.files?.length) {
+          void processFilesList(e.dataTransfer.files);
+        }
+      }}
     >
       <AmbientBackdrop />
 
-      {/* Drag & drop overlay */}
       {draggingOver && (
-        <div className="pointer-events-none fixed inset-0 z-50 flex items-center justify-center bg-black/65 backdrop-blur-lg">
+        <div className="no-print pointer-events-none fixed inset-0 z-50 flex items-center justify-center bg-black/65 backdrop-blur-lg">
           <div className="glass-panel rounded-[30px] px-10 py-8 text-center">
             <p className="text-xl font-semibold text-white">
-              Drop photos, audio, or files here
+              Drop photos, PDFs, audio, or files here
             </p>
             <p className="mt-1.5 text-sm text-zinc-300/80">
-              Vision analysis · Whisper voice-to-text · Code &amp; doc Q&amp;A
+              Vision · Whisper STT · Full PDF &amp; Code Analysis
             </p>
           </div>
         </div>
       )}
 
-      {/* Live camera capture modal */}
       {cameraOpen && (
         <CameraModal
           onCapture={handleCameraCapture}
@@ -838,11 +984,25 @@ export default function Home() {
         />
       )}
 
-      {/* Cross-tab synced Chat History drawer */}
+      {liveVoiceOpen && (
+        <HandsFreeVoiceModal
+          model={selectedModel}
+          mode={mode}
+          language={voiceLang}
+          ttsVoice="autumn"
+          onTurnComplete={handleLiveVoiceTurn}
+          onClose={() => setLiveVoiceOpen(false)}
+        />
+      )}
+
       <HistoryDrawer
         open={historyOpen}
         conversations={conversations}
         activeId={activeChatId}
+        theme={theme}
+        onThemeChange={handleThemeChange}
+        onExportActive={handleExportActive}
+        hasActiveMessages={messages.length > 0}
         onSelect={handleSelectConversation}
         onDelete={handleDeleteConversation}
         onClearAll={handleClearAllConversations}
@@ -850,32 +1010,29 @@ export default function Home() {
         onClose={() => setHistoryOpen(false)}
       />
 
-      {/* Unified hidden input: photos, audio, text/code/CSV/JSON files */}
       <input
         ref={fileInputRef}
         type="file"
         multiple
-        accept="image/*,audio/*,.mp3,.wav,.m4a,.ogg,.webm,.flac,.txt,.md,.csv,.tsv,.json,.xml,.yaml,.yml,.log,.html,.css,.js,.jsx,.ts,.tsx,.py,.java,.c,.cpp,.go,.rs,.sql,.sh,.pdf"
+        accept="image/*,audio/*,.mp3,.wav,.m4a,.ogg,.webm,.flac,.pdf,.txt,.md,.csv,.tsv,.json,.xml,.yaml,.yml,.log,.html,.css,.js,.jsx,.ts,.tsx,.py,.java,.c,.cpp,.go,.rs,.sql,.sh"
         className="hidden"
         onChange={(e) => {
-          if (e.target.files?.length) {
-            void processFilesList(e.target.files);
-          }
+          if (e.target.files?.length) void processFilesList(e.target.files);
           e.target.value = "";
         }}
-        aria-label="Attach photo, audio, or file"
+        aria-label="Attach photo, PDF, audio, or file"
       />
 
       {/* Floating Glass Pill Header */}
-      <header className="relative z-20 flex w-full justify-center px-4 pt-4 sm:px-6">
-        <div className="glass-pill flex w-full max-w-3xl items-center justify-between gap-2 rounded-full px-3 py-2 sm:px-4">
+      <header className="relative z-20 flex w-full justify-center px-3 pt-4 sm:px-6">
+        <div className="glass-pill flex w-full max-w-3xl items-center justify-between gap-2 rounded-full px-2.5 py-2 sm:px-4">
           <div className="flex items-center gap-2">
             <button
               type="button"
               onClick={() => setHistoryOpen(true)}
-              className="inline-flex items-center gap-1.5 rounded-full border border-white/12 bg-white/[0.05] px-3 py-1.5 text-[12px] font-medium text-zinc-200 transition hover:border-white/25 hover:bg-white/[0.12] hover:text-white active:scale-95"
+              className="inline-flex items-center gap-1.5 rounded-full border border-white/12 bg-white/[0.05] px-2.5 py-1.5 text-[12px] font-medium text-zinc-200 transition hover:border-white/25 hover:bg-white/[0.12] hover:text-white active:scale-95 sm:px-3"
               aria-label="Open chat history"
-              title="Chat history (saved locally)"
+              title="History, Export & Theme"
             >
               <svg className="h-3.5 w-3.5 text-sky-300/90" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.95">
                 <circle cx="12" cy="12" r="9" />
@@ -898,24 +1055,39 @@ export default function Home() {
               <span className="relative flex h-8 w-8 items-center justify-center rounded-full bg-white/[0.06] ring-1 ring-white/15 transition group-hover:ring-white/30">
                 <OrbitoLogo size={19} animated={loading} />
               </span>
-              <span className="flex items-baseline gap-1.5 text-[16px] tracking-tight">
+              <span className="flex items-baseline gap-1 text-[15px] tracking-tight sm:text-[16px]">
                 <span className="font-bold text-white">Orbito</span>
                 <span className="font-medium text-sky-300/90">GPT</span>
               </span>
             </button>
           </div>
 
-          <div className="flex items-center gap-2">
-            {/* Active model pill */}
-            <div className="hidden items-center gap-1.5 rounded-full border border-white/12 bg-white/[0.05] px-3 py-1.5 text-[12px] font-medium text-zinc-200 md:inline-flex">
-              <span className="text-zinc-300/75">Groq ·</span>
-              <span className="text-white">
-                {attachedImages.length > 0 ? "Vision" : activeModel.short}
-              </span>
-            </div>
+          <div className="flex items-center gap-1.5 sm:gap-2">
+            {installPrompt && (
+              <button
+                type="button"
+                onClick={() => void handleInstallPwa()}
+                className="hidden items-center gap-1 rounded-full border border-sky-300/35 bg-sky-400/15 px-3 py-1.5 text-[11.5px] font-semibold text-sky-100 transition hover:bg-sky-400/25 md:inline-flex"
+              >
+                <span>Install</span>
+              </button>
+            )}
 
-            {/* Live status pill */}
-            <div className="inline-flex items-center gap-2 rounded-full border border-white/12 bg-white/[0.05] px-3 py-1.5 text-[12px] font-medium text-zinc-200">
+            {/* Hands-free Live Voice pill */}
+            <button
+              type="button"
+              onClick={() => setLiveVoiceOpen(true)}
+              title="Hands-free Live Voice conversation"
+              aria-label="Open hands-free Live Voice mode"
+              className="inline-flex items-center gap-1.5 rounded-full border border-white/14 bg-white/[0.06] px-2.5 py-1.5 text-[12px] font-semibold text-white transition hover:border-sky-300/45 hover:bg-sky-400/15 active:scale-95 sm:px-3"
+            >
+              <svg className="h-3.5 w-3.5 text-sky-300" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1">
+                <path d="M12 3v18M8 7v10M16 7v10M4 10v4M20 10v4" strokeLinecap="round" />
+              </svg>
+              <span className="hidden sm:inline">Live</span>
+            </button>
+
+            <div className="inline-flex items-center gap-1.5 rounded-full border border-white/12 bg-white/[0.05] px-2.5 py-1.5 text-[12px] font-medium text-zinc-200 sm:px-3">
               <span
                 className={`h-1.5 w-1.5 rounded-full transition ${
                   voiceState === "recording"
@@ -929,11 +1101,11 @@ export default function Home() {
                 {voiceState === "recording"
                   ? "Listening"
                   : voiceState === "transcribing" || voiceState === "uploading"
-                    ? "Transcribing"
+                    ? "Reading"
                     : loading
                       ? "Thinking"
                       : streamingId
-                        ? "Responding"
+                        ? "Streaming"
                         : "Ready"}
               </span>
             </div>
@@ -942,12 +1114,13 @@ export default function Home() {
               <button
                 type="button"
                 onClick={handleNewChat}
-                className="inline-flex items-center gap-1.5 rounded-full border border-white/14 bg-white/[0.06] px-3.5 py-1.5 text-[12px] font-semibold text-white transition hover:border-white/25 hover:bg-white/[0.12] active:scale-95"
+                className="inline-flex items-center gap-1 rounded-full border border-white/14 bg-white/[0.06] px-2.5 py-1.5 text-[12px] font-semibold text-white transition hover:border-white/25 hover:bg-white/[0.12] active:scale-95 sm:px-3"
+                aria-label="Start new chat"
               >
-                <svg className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                <svg className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1">
                   <path d="M12 5v14M5 12h14" strokeLinecap="round" />
                 </svg>
-                <span>New chat</span>
+                <span className="hidden md:inline">New</span>
               </button>
             )}
           </div>
@@ -958,60 +1131,77 @@ export default function Home() {
       <main
         ref={scrollRef}
         onScroll={handleScroll}
-        className="orbito-scroll relative z-10 flex-1 overflow-y-auto px-4 pb-6 pt-6 sm:px-6"
+        className="orbito-scroll relative z-10 flex-1 overflow-y-auto px-4 pb-6 pt-5 sm:px-6"
       >
         <div className="mx-auto flex min-h-full w-full max-w-3xl flex-col">
           {!hasMessages ? (
-            <div className="flex flex-1 flex-col items-center justify-center py-6 sm:py-10">
-              <div className="glass-pill mb-5 inline-flex items-center gap-2 rounded-full px-4 py-1.5 text-[12.5px] font-medium text-zinc-200">
+            <div className="flex flex-1 flex-col items-center justify-center py-5 sm:py-8">
+              <div className="glass-pill mb-4 inline-flex items-center gap-2 rounded-full px-4 py-1.5 text-[12.5px] font-medium text-zinc-200">
                 <OrbitoLogo size={14} />
                 <span>Voice</span>
                 <span className="h-1 w-1 rounded-full bg-white/30" />
                 <span>Vision</span>
                 <span className="h-1 w-1 rounded-full bg-white/30" />
-                <span className="text-sky-300/90">Files</span>
+                <span>PDFs</span>
+                <span className="h-1 w-1 rounded-full bg-white/30" />
+                <span className="text-sky-300/90">Live</span>
               </div>
 
-              <h1 className="orbito-hero-title mb-7 text-center text-[38px] font-bold leading-[1.06] sm:text-[54px]">
+              <h1 className="orbito-hero-title mb-6 text-center text-[38px] font-bold leading-[1.06] sm:text-[52px]">
                 Speak, snap &amp; ask.
               </h1>
 
-              <div className="glass-panel w-full max-w-2xl rounded-[30px] p-6 sm:p-8">
-                <div className="mb-5 text-center">
-                  <div className="mx-auto mb-3.5 flex h-12 w-12 items-center justify-center rounded-2xl border border-white/15 bg-white/[0.06] shadow-[0_0_32px_rgba(56,189,248,0.16)]">
+              <div className="glass-panel w-full max-w-2xl rounded-[30px] p-5 sm:p-7">
+                <div className="mb-4 text-center">
+                  <div className="mx-auto mb-3 flex h-12 w-12 items-center justify-center rounded-2xl border border-white/15 bg-white/[0.06] shadow-[0_0_32px_var(--accent-glow-cool)]">
                     <OrbitoLogo size={28} />
                   </div>
-                  <h2 className="text-[22px] font-semibold tracking-tight text-white sm:text-[25px]">
+                  <h2 className="text-[21px] font-semibold tracking-tight text-white sm:text-[24px]">
                     Welcome to Orbito GPT
                   </h2>
-                  <p className="mx-auto mt-1.5 max-w-md text-[14.5px] leading-relaxed text-zinc-300/75">
-                    Talk with Whisper voice-to-text, snap or upload photos for AI vision analysis, or attach files &amp; code to get instant answers.
+                  <p className="mx-auto mt-1 max-w-md text-[14px] leading-relaxed text-zinc-300/75">
+                    Voice-to-text, live voice mode, photo OCR, PDF &amp; code Q&amp;A, neural TTS, and HTML preview — all in one glass workspace.
                   </p>
                 </div>
 
-                {/* Live Groq Model Selector Pill Set */}
-                <div className="mb-5 flex flex-wrap items-center justify-center gap-2">
-                  {MODELS.map((m) => {
-                    const active = m.id === selectedModel;
-                    return (
-                      <button
-                        key={m.id}
-                        type="button"
-                        onClick={() => setSelectedModel(m.id)}
-                        className={`rounded-full px-3.5 py-1.5 text-[12.5px] font-semibold transition active:scale-95 ${
-                          active
-                            ? "white-glow-pill"
-                            : "border border-white/12 bg-white/[0.04] text-zinc-300 hover:border-white/25 hover:bg-white/[0.09] hover:text-white"
-                        }`}
-                      >
-                        {m.label}
-                      </button>
-                    );
-                  })}
+                {/* Model Selector Pill Set */}
+                <div className="mb-3.5 flex flex-wrap items-center justify-center gap-2">
+                  {MODELS.map((m) => (
+                    <button
+                      key={m.id}
+                      type="button"
+                      onClick={() => setSelectedModel(m.id)}
+                      className={`rounded-full px-3.5 py-1.5 text-[12.5px] font-semibold transition active:scale-95 ${
+                        m.id === selectedModel
+                          ? "white-glow-pill"
+                          : "border border-white/12 bg-white/[0.04] text-zinc-300 hover:border-white/25 hover:bg-white/[0.09] hover:text-white"
+                      }`}
+                    >
+                      {m.label}
+                    </button>
+                  ))}
                 </div>
 
-                {/* Starter & Quick Action Pill Set */}
-                <div className="flex flex-wrap items-center justify-center gap-2.5 border-t border-white/10 pt-5">
+                {/* Persona / Mode Pill Set */}
+                <div className="mb-4 flex flex-wrap items-center justify-center gap-1.5">
+                  {MODES.map((m) => (
+                    <button
+                      key={m.id}
+                      type="button"
+                      onClick={() => setMode(m.id)}
+                      className={`rounded-full px-3 py-1 text-[11.5px] font-semibold transition ${
+                        mode === m.id
+                          ? "border border-sky-300/45 bg-sky-400/18 text-white"
+                          : "border border-white/10 bg-white/[0.025] text-zinc-400 hover:border-white/20 hover:text-zinc-200"
+                      }`}
+                    >
+                      {m.label}
+                    </button>
+                  ))}
+                </div>
+
+                {/* Starter & Quick Action Pills */}
+                <div className="flex flex-wrap items-center justify-center gap-2 border-t border-white/10 pt-4">
                   {STARTER_PROMPTS.map((item) => (
                     <button
                       key={item.label}
@@ -1025,7 +1215,7 @@ export default function Home() {
                           void submitPrompt(item.prompt);
                         }
                       }}
-                      className="glass-pill inline-flex items-center gap-2 rounded-full px-4 py-2.5 text-[13.5px] font-medium text-zinc-100 hover:-translate-y-0.5 active:scale-[0.97]"
+                      className="glass-pill inline-flex items-center gap-2 rounded-full px-4 py-2 text-[13px] font-medium text-zinc-100 hover:-translate-y-0.5 active:scale-[0.97]"
                     >
                       <StarterIcon name={item.icon} />
                       <span>{item.label}</span>
@@ -1037,16 +1227,16 @@ export default function Home() {
           ) : (
             <div className="flex flex-col gap-6 pb-4">
               {messages.map((msg, idx) => {
-                const isLastAi =
-                  msg.role === "ai" && idx === messages.length - 1;
+                const isLastAi = msg.role === "ai" && idx === messages.length - 1;
                 const isStreamingThis = msg.id === streamingId;
-                const displayText = isStreamingThis ? streamingText : msg.text;
+                const isThoughtOpen = Boolean(expandedThoughts[msg.id]);
 
                 if (msg.role === "user") {
+                  const isEditingThis = editingId === msg.id;
                   return (
                     <div
                       key={msg.id}
-                      className="animate-message-in flex flex-col items-end gap-2"
+                      className="animate-message-in group flex flex-col items-end gap-2"
                     >
                       {msg.images && msg.images.length > 0 ? (
                         <div className="flex flex-wrap justify-end gap-2">
@@ -1066,16 +1256,13 @@ export default function Home() {
                               key={i}
                               className="inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-white/[0.08] px-3 py-1 text-[12px] font-medium text-zinc-200 backdrop-blur-xl"
                             >
-                              <svg className="h-3.5 w-3.5 text-orange-300" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9">
-                                <rect x="3" y="3" width="18" height="18" rx="3" />
-                                <circle cx="8.5" cy="8.5" r="1.5" />
-                                <path d="M21 15l-5-5L5 21" strokeLinecap="round" strokeLinejoin="round" />
-                              </svg>
+                              <span className="h-1.5 w-1.5 rounded-full bg-orange-300" />
                               <span className="max-w-[180px] truncate">{name}</span>
                             </div>
                           ))}
                         </div>
                       ) : null}
+
                       {msg.files && msg.files.length > 0 && (
                         <div className="flex flex-wrap justify-end gap-1.5">
                           {msg.files.map((f, i) => (
@@ -1083,20 +1270,59 @@ export default function Home() {
                               key={i}
                               className="inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-white/[0.08] px-3 py-1 text-[12px] font-medium text-zinc-200 backdrop-blur-xl"
                             >
-                              <svg className="h-3.5 w-3.5 text-sky-300" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9">
-                                <path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z" strokeLinejoin="round" />
-                                <path d="M14 2v6h6" />
-                              </svg>
                               <span className="max-w-[180px] truncate">{f.name}</span>
                               <span className="text-zinc-400">({formatBytes(f.size)})</span>
                             </div>
                           ))}
                         </div>
                       )}
-                      {msg.text && (
-                        <div className="user-glass-bubble max-w-[82%] rounded-[24px] rounded-br-[8px] px-5 py-3 text-[15px] leading-relaxed whitespace-pre-wrap text-white">
-                          {msg.text}
+
+                      {isEditingThis ? (
+                        <div className="glass-panel w-full max-w-[88%] rounded-[22px] p-3">
+                          <textarea
+                            value={editingText}
+                            onChange={(e) => setEditingText(e.target.value)}
+                            rows={3}
+                            className="w-full resize-none rounded-xl border border-white/12 bg-black/40 p-2.5 text-[14.5px] text-white outline-none focus:border-sky-300/45"
+                            autoFocus
+                          />
+                          <div className="mt-2 flex justify-end gap-2">
+                            <button
+                              type="button"
+                              onClick={() => setEditingId(null)}
+                              className="rounded-full border border-white/12 bg-white/[0.05] px-3 py-1 text-[12px] font-medium text-zinc-300 hover:bg-white/[0.12]"
+                            >
+                              Cancel
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleSaveEdit(idx)}
+                              className="white-glow-pill rounded-full px-3.5 py-1 text-[12px] font-semibold"
+                            >
+                              Save &amp; Send
+                            </button>
+                          </div>
                         </div>
+                      ) : (
+                        <>
+                          {msg.text && (
+                            <div className="user-glass-bubble max-w-[82%] rounded-[24px] rounded-br-[8px] px-5 py-3 text-[15px] leading-relaxed whitespace-pre-wrap text-white">
+                              {msg.text}
+                            </div>
+                          )}
+                          {!isBusy && msg.text && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingId(msg.id);
+                                setEditingText(msg.text);
+                              }}
+                              className="no-print inline-flex items-center gap-1 rounded-full border border-white/10 bg-white/[0.04] px-2.5 py-0.5 text-[11px] font-medium text-zinc-400 opacity-0 transition hover:border-white/22 hover:bg-white/[0.1] hover:text-white group-hover:opacity-100 focus:opacity-100"
+                            >
+                              Edit
+                            </button>
+                          )}
+                        </>
                       )}
                     </div>
                   );
@@ -1112,7 +1338,7 @@ export default function Home() {
                         msg.isError
                           ? "border-rose-400/35 bg-rose-500/10"
                           : isStreamingThis
-                            ? "border-sky-300/45 bg-white/[0.06] shadow-[0_0_22px_rgba(56,189,248,0.28)]"
+                            ? "border-sky-300/45 bg-white/[0.06] shadow-[0_0_22px_var(--accent-glow-cool)]"
                             : "border-white/14 bg-white/[0.05]"
                       }`}
                     >
@@ -1120,7 +1346,7 @@ export default function Home() {
                     </div>
 
                     <div className="min-w-0 flex-1 pt-0.5">
-                      <div className="mb-1 flex items-center gap-2">
+                      <div className="mb-1.5 flex flex-wrap items-center gap-2">
                         <span className="text-[12.5px] font-semibold tracking-tight text-zinc-300">
                           Orbito GPT
                         </span>
@@ -1131,48 +1357,90 @@ export default function Home() {
                         )}
                       </div>
 
+                      {/* Collapsible GPT-OSS Reasoning / Thinking Trace Pill */}
+                      {msg.reasoning && !msg.isError && (
+                        <div className="no-print mb-2.5">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setExpandedThoughts((prev) => ({
+                                ...prev,
+                                [msg.id]: !prev[msg.id],
+                              }))
+                            }
+                            className="inline-flex items-center gap-1.5 rounded-full border border-white/12 bg-white/[0.045] px-3 py-1 text-[11.5px] font-medium text-zinc-300 transition hover:border-white/25 hover:bg-white/[0.09] hover:text-white"
+                          >
+                            <span
+                              className={`h-1.5 w-1.5 rounded-full ${
+                                isStreamingThis && !msg.text
+                                  ? "bg-sky-300 animate-pulse"
+                                  : "bg-zinc-400"
+                              }`}
+                            />
+                            <span>
+                              {isStreamingThis && !msg.text
+                                ? "Thinking…"
+                                : msg.thoughtMs
+                                  ? `Thought for ${(msg.thoughtMs / 1000).toFixed(1)}s`
+                                  : "View reasoning"}
+                            </span>
+                            <span className="text-[10px] opacity-75">
+                              {isThoughtOpen ? "▴" : "▾"}
+                            </span>
+                          </button>
+                          {isThoughtOpen && (
+                            <div className="mt-2 rounded-2xl border border-white/10 bg-white/[0.03] px-4 py-3 text-[13px] leading-relaxed whitespace-pre-wrap text-zinc-400">
+                              {msg.reasoning}
+                            </div>
+                          )}
+                        </div>
+                      )}
+
                       {msg.isError ? (
                         <div className="inline-flex items-center gap-2 rounded-2xl border border-rose-400/25 bg-rose-500/10 px-4 py-2.5 text-[14px] text-rose-200 backdrop-blur-xl">
                           <span>{msg.text}</span>
                         </div>
                       ) : (
                         <MessageContent
-                          text={displayText}
+                          text={msg.text}
                           streaming={isStreamingThis}
                         />
                       )}
 
                       {!isStreamingThis && (
                         <div
-                          className={`mt-2.5 flex items-center gap-1.5 transition-opacity duration-200 ${
-                            isLastAi
+                          className={`no-print mt-2.5 flex flex-wrap items-center gap-1.5 transition-opacity duration-200 ${
+                            isLastAi || speakingId === msg.id
                               ? "opacity-100"
                               : "opacity-0 group-hover:opacity-100 focus-within:opacity-100"
                           }`}
                         >
-                          {!msg.isError && (
-                            <button
-                              type="button"
-                              onClick={() => void handleCopyMessage(msg)}
-                              className="inline-flex items-center gap-1.5 rounded-full border border-white/10 bg-white/[0.04] px-2.5 py-1 text-[11.5px] font-medium text-zinc-400 transition hover:border-white/22 hover:bg-white/[0.09] hover:text-white"
-                            >
-                              {copiedId === msg.id ? (
-                                <>
-                                  <svg className="h-3 w-3 text-emerald-300" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2">
-                                    <path d="M5 13l4 4L19 7" strokeLinecap="round" strokeLinejoin="round" />
-                                  </svg>
-                                  <span className="text-emerald-200">Copied</span>
-                                </>
-                              ) : (
-                                <>
-                                  <svg className="h-3 w-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9">
-                                    <rect x="9" y="9" width="11" height="11" rx="2" />
-                                    <path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1" />
-                                  </svg>
-                                  <span>Copy</span>
-                                </>
-                              )}
-                            </button>
+                          {!msg.isError && msg.text && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => void handleToggleSpeak(msg)}
+                                className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11.5px] font-medium transition ${
+                                  speakingId === msg.id
+                                    ? "border-sky-300/45 bg-sky-400/18 text-sky-100"
+                                    : "border-white/10 bg-white/[0.04] text-zinc-400 hover:border-white/22 hover:bg-white/[0.09] hover:text-white"
+                                }`}
+                              >
+                                <svg className="h-3 w-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                                  <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" strokeLinejoin="round" />
+                                  <path d="M15.5 8.5a5 5 0 010 7" strokeLinecap="round" />
+                                </svg>
+                                <span>{speakingId === msg.id ? "Stop" : "Listen"}</span>
+                              </button>
+
+                              <button
+                                type="button"
+                                onClick={() => void handleCopyMessage(msg)}
+                                className="inline-flex items-center gap-1.5 rounded-full border border-white/10 bg-white/[0.04] px-2.5 py-1 text-[11.5px] font-medium text-zinc-400 transition hover:border-white/22 hover:bg-white/[0.09] hover:text-white"
+                              >
+                                <span>{copiedId === msg.id ? "Copied ✓" : "Copy"}</span>
+                              </button>
+                            </>
                           )}
 
                           {isLastAi && !isBusy && (
@@ -1181,10 +1449,6 @@ export default function Home() {
                               onClick={handleRetryLast}
                               className="inline-flex items-center gap-1.5 rounded-full border border-white/10 bg-white/[0.04] px-2.5 py-1 text-[11.5px] font-medium text-zinc-400 transition hover:border-white/22 hover:bg-white/[0.09] hover:text-white"
                             >
-                              <svg className="h-3 w-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9">
-                                <path d="M3 12a9 9 0 103-6.7L3 8" strokeLinecap="round" strokeLinejoin="round" />
-                                <path d="M3 3v5h5" strokeLinecap="round" strokeLinejoin="round" />
-                              </svg>
                               <span>Retry</span>
                             </button>
                           )}
@@ -1203,7 +1467,7 @@ export default function Home() {
       </main>
 
       {showScrollBtn && (
-        <div className="pointer-events-none fixed inset-x-0 bottom-36 z-30 flex justify-center">
+        <div className="no-print pointer-events-none fixed inset-x-0 bottom-36 z-30 flex justify-center">
           <button
             type="button"
             onClick={() => scrollToBottom("smooth")}
@@ -1218,9 +1482,8 @@ export default function Home() {
       )}
 
       {/* Floating Glassmorphism Pill Composer Dock */}
-      <footer className="relative z-20 px-4 pb-4 pt-2 sm:px-6 sm:pb-5">
+      <footer className="relative z-20 px-4 pb-3.5 pt-2 sm:px-6 sm:pb-4">
         <div className="relative mx-auto w-full max-w-3xl">
-          {/* Status / Error Pill Toast */}
           {voiceToast && (
             <div className="animate-message-in mb-2 flex justify-center">
               <div
@@ -1240,13 +1503,12 @@ export default function Home() {
             </div>
           )}
 
-          {/* Attached Photo Thumbnails & File Chips */}
           {hasAttachments && (
             <div className="animate-message-in mb-2 flex flex-wrap items-center gap-2 px-1">
               {attachedImages.map((img) => (
                 <div
                   key={img.id}
-                  className="group relative flex items-center gap-2 overflow-hidden rounded-2xl border border-white/18 bg-white/[0.08] p-1 pr-2.5 backdrop-blur-xl"
+                  className="flex items-center gap-2 overflow-hidden rounded-2xl border border-white/18 bg-white/[0.08] p-1 pr-2.5 backdrop-blur-xl"
                 >
                   <img
                     src={img.dataUrl}
@@ -1257,19 +1519,14 @@ export default function Home() {
                     <span className="max-w-[120px] truncate text-[12px] font-semibold text-white">
                       {img.name}
                     </span>
-                    <span className="text-[10.5px] text-sky-300/90">
-                      Qwen Vision
-                    </span>
+                    <span className="text-[10.5px] text-sky-300/90">Qwen Vision</span>
                   </div>
                   <button
                     type="button"
                     onClick={() =>
-                      setAttachedImages((prev) =>
-                        prev.filter((i) => i.id !== img.id)
-                      )
+                      setAttachedImages((prev) => prev.filter((i) => i.id !== img.id))
                     }
-                    aria-label={`Remove ${img.name}`}
-                    className="ml-1 flex h-5 w-5 items-center justify-center rounded-full bg-white/10 text-zinc-300 transition hover:bg-white/25 hover:text-white"
+                    className="ml-1 flex h-5 w-5 items-center justify-center rounded-full bg-white/10 text-zinc-300 hover:bg-white/25 hover:text-white"
                   >
                     ×
                   </button>
@@ -1281,25 +1538,19 @@ export default function Home() {
                   key={f.id}
                   className="flex items-center gap-2 rounded-full border border-white/18 bg-white/[0.08] py-1.5 pl-3 pr-2 backdrop-blur-xl"
                 >
-                  <svg className="h-3.5 w-3.5 text-sky-300" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9">
-                    <path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z" strokeLinejoin="round" />
-                    <path d="M14 2v6h6" />
-                  </svg>
                   <span className="max-w-[150px] truncate text-[12px] font-semibold text-white">
                     {f.name}
                   </span>
                   <span className="text-[10.5px] text-zinc-400">
+                    {f.pages ? `${f.pages}p · ` : ""}
                     {formatBytes(f.size)}
                   </span>
                   <button
                     type="button"
                     onClick={() =>
-                      setAttachedFiles((prev) =>
-                        prev.filter((x) => x.id !== f.id)
-                      )
+                      setAttachedFiles((prev) => prev.filter((x) => x.id !== f.id))
                     }
-                    aria-label={`Remove ${f.name}`}
-                    className="flex h-5 w-5 items-center justify-center rounded-full bg-white/10 text-zinc-300 transition hover:bg-white/25 hover:text-white"
+                    className="flex h-5 w-5 items-center justify-center rounded-full bg-white/10 text-zinc-300 hover:bg-white/25 hover:text-white"
                   >
                     ×
                   </button>
@@ -1308,7 +1559,6 @@ export default function Home() {
             </div>
           )}
 
-          {/* Active luminous halo behind composer */}
           {(isBusy || isVoiceActive) && (
             <div
               aria-hidden="true"
@@ -1316,8 +1566,8 @@ export default function Home() {
               style={{
                 background:
                   voiceState === "recording"
-                    ? "linear-gradient(90deg, rgba(251,113,133,0.48), rgba(251,146,60,0.42), rgba(56,189,248,0.34))"
-                    : "linear-gradient(90deg, rgba(251,146,60,0.38), rgba(56,189,248,0.45), rgba(255,255,255,0.28))",
+                    ? "linear-gradient(90deg, rgba(251,113,133,0.48), var(--accent-primary), var(--accent-secondary))"
+                    : "linear-gradient(90deg, var(--accent-primary), var(--accent-secondary), rgba(255,255,255,0.28))",
               }}
             />
           )}
@@ -1335,28 +1585,26 @@ export default function Home() {
               />
             ) : (
               <>
-                {/* Attach photo, audio, or file pill */}
                 <button
                   type="button"
                   disabled={isBusy || voiceState === "uploading"}
                   onClick={() => fileInputRef.current?.click()}
-                  title="Attach photo, audio, or file"
-                  aria-label="Attach photo, audio, or file"
-                  className="inline-flex h-[44px] w-[44px] shrink-0 items-center justify-center rounded-full border border-white/12 bg-white/[0.05] text-zinc-300 transition hover:border-white/25 hover:bg-white/[0.11] hover:text-white active:scale-95 disabled:cursor-not-allowed disabled:opacity-45"
+                  title="Attach photo, PDF, audio, or file"
+                  aria-label="Attach photo, PDF, audio, or file"
+                  className="inline-flex h-[44px] w-[44px] shrink-0 items-center justify-center rounded-full border border-white/12 bg-white/[0.05] text-zinc-300 transition hover:border-white/25 hover:bg-white/[0.11] hover:text-white active:scale-95 disabled:opacity-45"
                 >
                   <svg className="h-[18px] w-[18px]" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.85">
                     <path d="M21.44 11.05l-9.19 9.19a6 6 0 01-8.49-8.49l9.19-9.19a4 4 0 015.66 5.66l-9.2 9.19a2 2 0 01-2.83-2.83l8.49-8.48" strokeLinecap="round" strokeLinejoin="round" />
                   </svg>
                 </button>
 
-                {/* Live Camera pill */}
                 <button
                   type="button"
                   disabled={isBusy || voiceState === "uploading"}
                   onClick={() => setCameraOpen(true)}
                   title="Open camera to analyze a photo"
                   aria-label="Open camera to analyze a photo"
-                  className="inline-flex h-[44px] w-[44px] shrink-0 items-center justify-center rounded-full border border-white/12 bg-white/[0.05] text-zinc-300 transition hover:border-orange-300/40 hover:bg-orange-400/12 hover:text-white active:scale-95 disabled:cursor-not-allowed disabled:opacity-45"
+                  className="inline-flex h-[44px] w-[44px] shrink-0 items-center justify-center rounded-full border border-white/12 bg-white/[0.05] text-zinc-300 transition hover:border-orange-300/40 hover:bg-orange-400/12 hover:text-white active:scale-95 disabled:opacity-45"
                 >
                   <svg className="h-[18px] w-[18px]" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.85">
                     <circle cx="12" cy="13" r="3" />
@@ -1364,11 +1612,10 @@ export default function Home() {
                   </svg>
                 </button>
 
-                {/* Input well */}
                 <div className="glass-input-well flex flex-1 items-center gap-2 rounded-full px-4 py-2.5 sm:px-5">
                   {voiceState === "uploading" ? (
                     <span className="thinking-shimmer-text text-[14px] font-semibold">
-                      Transcribing audio…
+                      Processing attachment…
                     </span>
                   ) : (
                     <input
@@ -1379,7 +1626,7 @@ export default function Home() {
                       placeholder={
                         hasAttachments
                           ? `Ask ${effectiveModelLabel} about attachment...`
-                          : `Ask ${activeModel.label}, speak, or drop a file...`
+                          : `Ask ${activeModel.label}${mode !== "normal" ? ` (${mode})` : ""}, speak, or drop PDF...`
                       }
                       aria-label="Message Orbito GPT"
                       className="w-full bg-transparent text-[15px] text-white placeholder-zinc-400/80 outline-none"
@@ -1388,14 +1635,13 @@ export default function Home() {
                   )}
                 </div>
 
-                {/* Microphone Voice -> Text pill */}
                 <button
                   type="button"
                   disabled={isBusy || voiceState === "uploading"}
                   onClick={() => setVoiceState("recording")}
-                  title="Record voice and convert to text (Whisper)"
+                  title="Record voice to text (Whisper)"
                   aria-label="Record voice to text"
-                  className="inline-flex h-[44px] w-[44px] shrink-0 items-center justify-center rounded-full border border-white/14 bg-white/[0.06] text-zinc-200 transition hover:border-sky-300/45 hover:bg-sky-400/15 hover:text-white hover:shadow-[0_0_20px_rgba(56,189,248,0.28)] active:scale-95 disabled:cursor-not-allowed disabled:opacity-45"
+                  className="inline-flex h-[44px] w-[44px] shrink-0 items-center justify-center rounded-full border border-white/14 bg-white/[0.06] text-zinc-200 transition hover:border-sky-300/45 hover:bg-sky-400/15 hover:text-white active:scale-95 disabled:opacity-45"
                 >
                   <svg className="h-[18px] w-[18px]" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9">
                     <rect x="9" y="3" width="6" height="11" rx="3" />
@@ -1435,9 +1681,9 @@ export default function Home() {
             )}
           </form>
 
-          {/* Compact footer with Whisper voice language pills */}
+          {/* Compact footer with language & creator credit */}
           <div className="mt-2.5 flex flex-wrap items-center justify-center gap-2 text-[11.5px] font-medium tracking-wide text-zinc-500">
-            <span>Whisper STT · Qwen Vision · File Q&amp;A</span>
+            <span>Whisper STT · Qwen Vision · PDF &amp; File Q&amp;A</span>
             <span className="text-white/20">·</span>
             <div
               className="inline-flex items-center gap-1 rounded-full border border-white/10 bg-white/[0.03] p-0.5"

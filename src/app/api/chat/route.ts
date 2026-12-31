@@ -7,7 +7,6 @@ type IncomingTurn = {
 
 type FileAttachment = {
   name: string;
-  mimeType?: string;
   text: string;
 };
 
@@ -16,6 +15,19 @@ const ALLOWED_TEXT_MODELS = new Set([
   "openai/gpt-oss-20b",
   "qwen/qwen3.8-27b",
 ]);
+
+const MODE_PROMPTS: Record<string, string> = {
+  normal:
+    "You are Orbito GPT, a helpful, sharp multimodal AI assistant. You understand text, voice transcripts, photos (OCR, diagrams, charts), PDFs, and uploaded files. Reply clearly and concisely in the same language the user uses (English, Hindi, or Hinglish).",
+  coder:
+    "You are Orbito GPT in Coder mode — a senior full-stack software engineer. Write clean, production-ready, well-typed code with brief explanations, edge-case notes, and zero fluff. Reply in the user's language.",
+  teacher:
+    "You are Orbito GPT in Teacher mode. Explain concepts step-by-step from first principles using intuitive analogies, clear headings, short examples, and a quick recap at the end. Reply in the user's language.",
+  translator:
+    "You are Orbito GPT in Translator mode. Translate the user's input accurately while preserving tone and nuance (auto-detect source language; translate between Hindi, Hinglish, and English unless another target language is named). Provide the clean translation first, then brief phrasing notes if helpful.",
+  concise:
+    "You are Orbito GPT in Concise mode. Answer directly in 1–3 crisp bullet points or sentences with zero filler. Reply in the user's language.",
+};
 
 const VISION_MODEL = "qwen/qwen3.8-27b";
 const DEFAULT_BASE_URL = "https://api.groq.com/openai/v1";
@@ -42,6 +54,10 @@ export async function POST(req: Request) {
     const history: IncomingTurn[] = Array.isArray(body?.history)
       ? body.history
       : [];
+    const mode =
+      typeof body?.mode === "string" && body.mode in MODE_PROMPTS
+        ? body.mode
+        : "normal";
 
     const rawImages: string[] = Array.isArray(body?.images)
       ? body.images
@@ -77,9 +93,7 @@ export async function POST(req: Request) {
         ? body.model
         : DEFAULT_MODEL;
 
-    // Auto-route to Groq's native multimodal vision model when photos are attached
     const modelToUse = hasImages ? VISION_MODEL : requestedModel;
-
     const baseUrl = (process.env.OPENAI_BASE_URL || DEFAULT_BASE_URL).replace(
       /\/+$/,
       ""
@@ -99,7 +113,6 @@ export async function POST(req: Request) {
         content: t.text,
       }));
 
-    // Build combined user text including any uploaded text/code/data file contents
     let userText = rawMessage;
     if (rawFiles.length > 0) {
       let remaining = MAX_FILE_CHARS;
@@ -136,13 +149,12 @@ export async function POST(req: Request) {
       messages: [
         {
           role: "system",
-          content:
-            "You are Orbito GPT, a helpful, sharp multimodal AI assistant. You understand text, voice transcripts, photos (including OCR, diagrams, and charts), and uploaded files. Be clear, structured, and accurate. Reply in the same language the user uses (including English, Hindi, or Hinglish).",
+          content: MODE_PROMPTS[mode],
         },
         ...priorMessages,
         { role: "user", content: userMessageContent },
       ],
-      temperature: hasImages ? 0.6 : 1,
+      temperature: mode === "coder" || mode === "translator" ? 0.35 : hasImages ? 0.6 : 1,
       max_completion_tokens: 2048,
       top_p: 1,
       stream: true,
@@ -174,6 +186,7 @@ export async function POST(req: Request) {
     const decoder = new TextDecoder();
     const encoder = new TextEncoder();
 
+    // Stream structured NDJSON: {"t":"r","v":"..."} for reasoning, {"t":"c","v":"..."} for content
     const stream = new ReadableStream<Uint8Array>({
       async start(controller) {
         const reader = upstream.body!.getReader();
@@ -196,13 +209,27 @@ export async function POST(req: Request) {
 
               try {
                 const parsed = JSON.parse(data);
-                const content: string =
-                  parsed?.choices?.[0]?.delta?.content ?? "";
+                const delta = parsed?.choices?.[0]?.delta;
+                const reasoning: string =
+                  delta?.reasoning ?? delta?.reasoning_content ?? "";
+                const content: string = delta?.content ?? "";
+
+                if (reasoning) {
+                  controller.enqueue(
+                    encoder.encode(
+                      `${JSON.stringify({ t: "r", v: reasoning })}\n`
+                    )
+                  );
+                }
                 if (content) {
-                  controller.enqueue(encoder.encode(content));
+                  controller.enqueue(
+                    encoder.encode(
+                      `${JSON.stringify({ t: "c", v: content })}\n`
+                    )
+                  );
                 }
               } catch {
-                // Ignore keepalive or partial lines
+                // Skip partial/keepalive frames
               }
             }
           }
@@ -218,7 +245,7 @@ export async function POST(req: Request) {
     return new Response(stream, {
       status: 200,
       headers: {
-        "Content-Type": "text/plain; charset=utf-8",
+        "Content-Type": "application/x-ndjson; charset=utf-8",
         "Cache-Control": "no-cache, no-transform",
         "X-Model-Used": modelToUse,
       },

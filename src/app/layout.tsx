@@ -1,5 +1,6 @@
 import type { Metadata, Viewport } from "next";
 import { Urbanist, JetBrains_Mono } from "next/font/google";
+import { PwaRegistrar } from "@/components/PwaRegistrar";
 import "./globals.css";
 
 const urbanist = Urbanist({
@@ -19,9 +20,16 @@ const jetbrainsMono = JetBrains_Mono({
 export const metadata: Metadata = {
   title: "Orbito GPT",
   description:
-    "Orbito GPT — a fluid glassmorphism AI chat powered by Groq's OpenAI-compatible API.",
+    "Orbito GPT — multimodal glassmorphism AI with Whisper voice-to-text, Qwen Vision, PDF & file analysis, and Orpheus TTS.",
+  manifest: "/manifest.webmanifest",
   icons: {
     icon: "/orbito-logo.svg",
+    apple: "/orbito-logo.svg",
+  },
+  appleWebApp: {
+    capable: true,
+    statusBarStyle: "black-translucent",
+    title: "Orbito GPT",
   },
 };
 
@@ -37,9 +45,11 @@ export default function RootLayout({
   return (
     <html
       lang="en"
+      data-theme="amber"
       className={`${urbanist.variable} ${jetbrainsMono.variable} dark h-full antialiased`}
     >
       <body className="min-h-full flex flex-col bg-[#040406] text-zinc-100 font-sans selection:bg-sky-400/30 selection:text-white">
+        <PwaRegistrar />
         {children}
       </body>
     </html>

@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useState } from "react";
+import { createPortal } from "react-dom";
 
 type MessageContentProps = {
   text: string;
@@ -72,14 +73,14 @@ function HtmlPreviewModal({
     ? html
     : `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>body{margin:16px;font-family:system-ui,-apple-system,sans-serif;background:#0b0d12;color:#f4f4f6}</style></head><body>${html}</body></html>`;
 
-  return (
+  return createPortal(
     <div
-      className="no-print fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-xl"
+      className="no-print fixed inset-0 z-[100] flex items-center justify-center bg-black/75 p-4 backdrop-blur-xl"
       role="dialog"
       aria-modal="true"
       aria-label="Live code preview"
     >
-      <div className="glass-panel flex h-[80vh] w-full max-w-3xl flex-col overflow-hidden rounded-[28px]">
+      <div className="glass-panel flex h-[82vh] w-full max-w-3xl flex-col overflow-hidden rounded-[28px]">
         <div className="flex items-center justify-between border-b border-white/10 px-5 py-3">
           <div className="flex items-center gap-2">
             <span className="h-2 w-2 rounded-full bg-emerald-300 shadow-[0_0_8px_rgba(110,231,183,0.9)]" />
@@ -103,7 +104,8 @@ function HtmlPreviewModal({
           className="h-full w-full flex-1 bg-white"
         />
       </div>
-    </div>
+    </div>,
+    document.body
   );
 }
 
@@ -234,7 +236,7 @@ export function MessageContent({ text, streaming = false }: MessageContentProps)
           const isVeryLast = isLastPart && bIdx === blocks.length - 1;
           const lines = trimmed.split("\n");
 
-          if (lines.length === 1 && /^#{1,3}\s+/.test(lines[0])) {
+          if (/^#{1,3}\s+/.test(lines[0])) {
             const level = lines[0].match(/^#+/)?.[0].length ?? 2;
             const headingText = lines[0].replace(/^#{1,3}\s+/, "");
             const sizeClass =
@@ -243,11 +245,27 @@ export function MessageContent({ text, streaming = false }: MessageContentProps)
                 : level === 2
                   ? "text-lg font-semibold text-white mt-2"
                   : "text-[15.5px] font-semibold text-white mt-1.5";
+            const restLines = lines.slice(1);
             return (
-              <h3 key={`h-${pIdx}-${bIdx}`} className={sizeClass}>
-                {renderInline(headingText, `hi-${pIdx}-${bIdx}`)}
-                {streaming && isVeryLast && <span className="orbito-stream-orb" />}
-              </h3>
+              <React.Fragment key={`h-${pIdx}-${bIdx}`}>
+                <h3 className={sizeClass}>
+                  {renderInline(headingText, `hi-${pIdx}-${bIdx}`)}
+                  {streaming && isVeryLast && restLines.length === 0 && (
+                    <span className="orbito-stream-orb" />
+                  )}
+                </h3>
+                {restLines.length > 0 && (
+                  <p className="whitespace-pre-wrap">
+                    {restLines.map((l, li) => (
+                      <React.Fragment key={li}>
+                        {li > 0 && <br />}
+                        {renderInline(l.replace(/^\s*[-*•]\s+/, "• "), `hr-${pIdx}-${bIdx}-${li}`)}
+                      </React.Fragment>
+                    ))}
+                    {streaming && isVeryLast && <span className="orbito-stream-orb" />}
+                  </p>
+                )}
+              </React.Fragment>
             );
           }
 
